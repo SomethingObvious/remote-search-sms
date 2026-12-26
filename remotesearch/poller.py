@@ -11,21 +11,24 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
-from .android import Phone, PhoneInbox, make_phone_texter
+from .android import Phone, PhoneAuthError, PhoneInbox, make_phone_texter
 from .config import (
     ANDROID_KEYS,
     MAIL_KEYS,
+    TELEGRAM_KEYS,
     TWILIO_KEYS,
     beside_config,
     phone_number,
     require,
+    sender_entries,
     sender_list,
     setting,
 )
-from .mail import LoginError, Mailbox, MailInbox, servers
+from .mail import FolderError, LoginError, Mailbox, MailInbox, servers
 from .reply import DEFAULT_SMS_CHARS, ONLINE_TEXT, Answerer, Incoming, Responder
 from .sms import TwilioInbox, make_texter, twilio_client
 from .state import DEFAULT_STATE_FILE, State, hold
+from .telegram import Bot, TelegramAuthError, TelegramInbox, make_telegram_sender
 
 logger = logging.getLogger("remotesearch")
 
@@ -34,6 +37,7 @@ DEFAULT_MAX_REPLIES = 10  # per poll, and every reply is a billed SMS
 DEFAULT_MAX_PER_HOUR = 30
 DEFAULT_INTERVAL = 5
 MOST_BACKOFF = 300
+FATAL_ERRORS = (LoginError, FolderError, PhoneAuthError, TelegramAuthError)
 
 
 class Inbox(Protocol):
@@ -99,22 +103,29 @@ class Poller:
                 f"MAX_SMS_CHARS is {self.limit}, but Twilio won't send more than "
                 f"{TWILIO_MAX_CHARS} characters in one text."
             )
-        self.allowed = sender_list(config)
-        if not self.allowed:
-            raise SystemExit(
-                "ALLOWED_SENDERS is empty, so anyone who found the address or number would get "
-                "replies. Set it to your +phone number, your carrier's gateway domain or the "
-                "email addresses that can ask."
-            )
+        self.allowed, self.sender_limits = sender_entries(config)
+        self.passcode = config.get("PASSCODE", "").strip()
         use_mail = any(config.get(k) for k in MAIL_KEYS)
         use_texts = any(s.startswith("+") for s in self.allowed)
         use_twilio = any(config.get(k) for k in TWILIO_KEYS)
         use_android = any(config.get(k) for k in ANDROID_KEYS)
-        if not use_mail and not use_texts:
+        use_telegram = any(config.get(k) for k in TELEGRAM_KEYS)
+        if not self.allowed and not self.passcode and not use_telegram:
+            raise SystemExit(
+                "ALLOWED_SENDERS is empty, so anyone who found the address or number would get "
+                "replies. Set it to your +phone number, your carrier's gateway domain, a "
+                "tg:123456789 Telegram ID or the email addresses that can ask."
+            )
+        if (
+            not use_mail
+            and not use_texts
+            and not use_telegram
+            and not (self.passcode and (use_twilio or use_android))
+        ):
             raise SystemExit(
                 f"{source} doesn't set up anything to watch. Set MAIL_ADDRESS and MAIL_PASSWORD "
-                "to read email, or put your +phone number in ALLOWED_SENDERS and set up Twilio "
-                "or an Android phone to answer texts."
+                "to read email, TELEGRAM_BOT_TOKEN for Telegram, or put your +phone number in "
+                "ALLOWED_SENDERS and set up Twilio or an Android phone to answer texts."
             )
         if use_texts and not use_twilio and not use_android:
             raise SystemExit(
@@ -125,58 +136,127 @@ class Poller:
             config,
             (MAIL_KEYS if use_mail else ())
             + (TWILIO_KEYS if use_twilio else ())
-            + (ANDROID_KEYS if use_android else ()),
+            + (ANDROID_KEYS if use_android else ())
+            + (TELEGRAM_KEYS if use_telegram else ()),
             source,
         )
         self.interval = setting(config, "POLL_INTERVAL", DEFAULT_INTERVAL)
         self.max_replies = setting(config, "MAX_REPLIES_PER_POLL", DEFAULT_MAX_REPLIES)
-        self.state = State(beside_config(config, "STATE_FILE", DEFAULT_STATE_FILE), dry_run=dry_run)
-        self.responder = Responder(Answerer(config, self.limit), self.state)
-        per_hour = setting(config, "MAX_REPLIES_PER_HOUR", DEFAULT_MAX_PER_HOUR)
-        # Dry runs send nothing, so they don't use up the hour's replies.
-        self.hourly = None if dry_run else HourlyCap(self.state, per_hour)
-        self.recent: deque[dict[str, Any]] = deque(maxlen=50)
-        self.inboxes: list[Inbox] = []
+        state_path = beside_config(config, "STATE_FILE", DEFAULT_STATE_FILE)
+        # Lock before loading state or opening IMAP so a second instance fails cleanly.
+        self._lock = None if dry_run else hold(state_path)
         self._closers: list[Any] = []
+        try:
+            self.state = State(state_path, dry_run=dry_run)
+            self.responder = Responder(Answerer(config, self.limit), self.state)
+            per_hour = setting(config, "MAX_REPLIES_PER_HOUR", DEFAULT_MAX_PER_HOUR)
+            # Dry runs send nothing, so they don't use up the hour's replies.
+            self.hourly = None if dry_run else HourlyCap(self.state, per_hour)
+            self._data_lock = threading.Lock()
+            self.recent: deque[dict[str, Any]] = deque(maxlen=50)
+            self.blocked: deque[dict[str, Any]] = deque(maxlen=20)
+            self.inboxes: list[Inbox] = []
+            self._inbox_backoff: dict[int, tuple[int, float]] = {}
 
-        client = twilio_client(config) if use_twilio else None
-        phone = (
-            Phone(config["ANDROID_URL"], config["ANDROID_USER"], config["ANDROID_PASSWORD"])
-            if use_android
-            else None
-        )
-        twilio_text = make_texter(None if dry_run else client, config.get("TWILIO_PHONE_FROM", ""))
-        phone_text = make_phone_texter(None if dry_run else phone)
-        # The phone's texts cost nothing past its plan, so it's used when both are set up.
-        text = phone_text if phone else twilio_text
-        to = config.get("PHONE_TO", "")
-        text_phone = partial(text, to) if (client or phone) and to else None
-        # Someone texting by email gateway can't see the log, so a text says it's up.
-        self.announce = text_phone if use_mail else None
-        if use_mail:
-            self.inboxes.append(self._mail_inbox(text_phone, catch_up))
-        if use_texts and client:
-            logger.info("Checking texts to %s", config["TWILIO_PHONE_FROM"])
-            self.inboxes.append(
-                TwilioInbox(
-                    client,
-                    config["TWILIO_PHONE_FROM"],
-                    self.state,
-                    twilio_text,
-                    allowed=self.allowed,
-                    catch_up=catch_up,
+            client = twilio_client(config) if use_twilio else None
+            phone = (
+                Phone(config["ANDROID_URL"], config["ANDROID_USER"], config["ANDROID_PASSWORD"])
+                if use_android
+                else None
+            )
+            raw_from = config.get("TWILIO_PHONE_FROM", "").strip()
+            twilio_from = phone_number(raw_from) or raw_from
+            twilio_text = make_texter(None if dry_run else client, twilio_from)
+            phone_text = make_phone_texter(None if dry_run else phone)
+            # The phone's texts cost nothing past its plan, so it's used when both are set up.
+            text = phone_text if phone else twilio_text
+            raw_to = config.get("PHONE_TO", "").strip()
+            to = phone_number(raw_to) or raw_to
+            text_phone = partial(text, to) if (client or phone) and to else None
+            text_number = text if (client or phone) else None
+            # Someone texting by email gateway can't see the log, so a text says it's up.
+            self.announce = text_phone if use_mail else None
+            if use_mail:
+                self.inboxes.append(self._mail_inbox(text_phone, text_number, catch_up))
+            if (use_texts or self.passcode) and client:
+                logger.info("Checking texts to %s", twilio_from)
+                self.inboxes.append(
+                    TwilioInbox(
+                        client,
+                        twilio_from,
+                        self.state,
+                        twilio_text,
+                        allowed=self.allowed,
+                        catch_up=catch_up,
+                        passcode=self.passcode,
+                        on_blocked=self._record_blocked,
+                    )
                 )
-            )
-        if use_texts and phone:
-            logger.info("Checking texts to the phone at %s", phone.url)
-            self.inboxes.append(
-                PhoneInbox(phone, self.state, phone_text, allowed=self.allowed, catch_up=catch_up)
-            )
-        logger.info("Answering %s only", ", ".join(sorted(self.allowed)))
-        # Dry runs write nothing, so one can run beside the real thing.
-        self._lock = None if dry_run else hold(self.state.path)
+            if (use_texts or self.passcode) and phone:
+                logger.info("Checking texts to the phone at %s", phone.display_url)
+                self.inboxes.append(
+                    PhoneInbox(
+                        phone,
+                        self.state,
+                        phone_text,
+                        allowed=self.allowed,
+                        catch_up=catch_up,
+                        passcode=self.passcode,
+                        on_blocked=self._record_blocked,
+                    )
+                )
+            if use_telegram:
+                bot = Bot(config["TELEGRAM_BOT_TOKEN"])
+                logger.info("Checking Telegram bot updates")
+                self.inboxes.append(
+                    TelegramInbox(
+                        bot,
+                        self.state,
+                        make_telegram_sender(None if dry_run else bot),
+                        allowed=self.allowed,
+                        catch_up=catch_up,
+                        passcode=self.passcode,
+                        on_blocked=self._record_blocked,
+                    )
+                )
+            if self.allowed:
+                logger.info("Answering %s only", ", ".join(sorted(self.allowed)))
+            elif self.passcode:
+                logger.info("Answering senders with PASSCODE only")
+            else:
+                logger.info("Waiting for Telegram senders to be allowed on the Activity page")
+        except BaseException:
+            self.close()
+            raise
 
-    def _mail_inbox(self, text_phone: Any, catch_up: bool) -> MailInbox:
+    def _record_blocked(self, sender: str, via: str, preview: str) -> None:
+        with self._data_lock:
+            self.blocked.appendleft(
+                {
+                    "at": datetime.now(UTC).isoformat(timespec="seconds"),
+                    "sender": sender,
+                    "via": via,
+                    "question": preview[:120],
+                }
+            )
+
+    def allow_sender(self, sender: str) -> None:
+        """Live-allow a sender for SMS/Telegram inboxes and drop it from the blocked list."""
+        with self._data_lock:
+            self.allowed.add(sender)
+            self.blocked = deque(
+                (b for b in self.blocked if b["sender"] != sender), maxlen=self.blocked.maxlen
+            )
+
+    def snapshot_recent(self) -> list[dict[str, Any]]:
+        with self._data_lock:
+            return list(self.recent)
+
+    def snapshot_blocked(self) -> list[dict[str, Any]]:
+        with self._data_lock:
+            return list(self.blocked)
+
+    def _mail_inbox(self, text_phone: Any, text_number: Any, catch_up: bool) -> MailInbox:
         imap, smtp = servers(self.config)
         box = Mailbox(
             self.config["MAIL_ADDRESS"],
@@ -191,8 +271,10 @@ class Poller:
             allowed=self.allowed,
             sms_senders=sender_list(self.config, "REPLY_BY_SMS"),
             text_phone=text_phone,
+            text_number=text_number,
             phone=phone_number(self.config.get("PHONE_TO", "")) or "",
             dry_run=self.dry_run,
+            on_blocked=self._record_blocked,
         )
         if not catch_up:
             waiting = inbox.skip_waiting()
@@ -205,22 +287,46 @@ class Poller:
         """Answer what's waiting in every inbox, up to the caps, and return how many went out.
 
         Both caps are checked before the next message is taken, so whatever's left stays
-        unread or unseen, and gets its answer on a later poll.
+        unread or unseen, and gets its answer on a later poll. When multiple inboxes are
+        configured, a transient outage in one inbox backs off without starving the others.
         """
         replied = 0
-        for inbox in self.inboxes:
+        multi = len(self.inboxes) > 1
+        now_m = time.monotonic()
+        for idx, inbox in enumerate(self.inboxes):
             if self.hourly and self.hourly.reached():
                 return replied
-            for incoming in inbox.fetch():
-                replied += self.answer(incoming)
-                if replied >= self.max_replies:
-                    logger.warning(
-                        "Sent %d replies this poll, which is the cap, so the rest wait",
-                        self.max_replies,
-                    )
-                    return replied
-                if self.hourly and self.hourly.reached():
-                    return replied
+            if multi:
+                fails, until = self._inbox_backoff.get(idx, (0, 0.0))
+                if fails and now_m < until:
+                    continue
+            try:
+                for incoming in inbox.fetch():
+                    replied += self.answer(incoming)
+                    if replied >= self.max_replies:
+                        logger.warning(
+                            "Sent %d replies this poll, which is the cap, so the rest wait",
+                            self.max_replies,
+                        )
+                        return replied
+                    if self.hourly and self.hourly.reached():
+                        return replied
+                self._inbox_backoff.pop(idx, None)
+            except FATAL_ERRORS:
+                raise
+            except Exception as exc:
+                if not multi:
+                    raise
+                fails = self._inbox_backoff.get(idx, (0, 0.0))[0] + 1
+                delay = min(self.interval * 2**fails, MOST_BACKOFF)
+                self._inbox_backoff[idx] = (fails, time.monotonic() + delay)
+                logger.error(
+                    "%s poll failed (%d in a row, retrying in %ds): %s",
+                    type(inbox).__name__,
+                    fails,
+                    delay,
+                    exc,
+                )
         return replied
 
     def answer(self, incoming: Incoming) -> bool:
@@ -228,20 +334,26 @@ class Poller:
         try:
             logger.info("Question from %s: %s", incoming.sender or "someone", incoming.text)
             asker = incoming.replies_to or incoming.sender
-            reply = self.responder.reply(asker, incoming.text, incoming.channel)
+            limit = self.sender_limits.get(asker) or self.sender_limits.get(incoming.sender)
+            reply, commit = self.responder.prepare(
+                asker, incoming.text, incoming.channel, limit=limit
+            )
             sent = incoming.send(reply)
+            if sent:
+                commit()
         except Exception as exc:  # one bad question shouldn't hold up the rest
             logger.error("Couldn't answer %s: %s", incoming.sender, exc)
             return False
-        self.recent.appendleft(
-            {
-                "at": datetime.now(UTC).isoformat(timespec="seconds"),
-                "sender": incoming.sender,
-                "question": incoming.text,
-                "reply": reply,
-                "sent": sent,
-            }
-        )
+        with self._data_lock:
+            self.recent.appendleft(
+                {
+                    "at": datetime.now(UTC).isoformat(timespec="seconds"),
+                    "sender": incoming.sender,
+                    "question": incoming.text,
+                    "reply": reply,
+                    "sent": sent,
+                }
+            )
         if sent and self.hourly:
             self.hourly.count()
         return sent
@@ -256,8 +368,8 @@ class Poller:
             try:
                 self.poll()
                 failures = 0
-            except LoginError:
-                raise  # retrying can't fix a changed password
+            except FATAL_ERRORS:
+                raise  # retrying can't fix a refused password or missing folder
             except Exception as exc:  # mail servers and Twilio have short outages
                 failures += 1
                 logger.error("Poll failed (%d in a row): %s", failures, exc)

@@ -47,14 +47,16 @@ def call(
 
 
 @pytest.fixture
-def app(tmp_path: Path) -> App:
+def app(tmp_path: Path) -> Any:
     config = tmp_path / "config.txt"
     config.write_text(
         "# Who can ask\nALLOWED_SENDERS=+17785551234\nMAIL_PASSWORD=abcd efgh ijkl mnop\n"
         f"STATE_FILE={tmp_path / 'state.json'}\n",
         encoding="utf-8",
     )
-    return App(config)
+    instance = App(config)
+    yield instance
+    instance.close()
 
 
 def test_page_carries_the_token(app: App) -> None:

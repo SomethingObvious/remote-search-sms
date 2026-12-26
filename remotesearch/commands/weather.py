@@ -1,13 +1,35 @@
-"""Weather now, three days of forecast and the sun, from Open-Meteo, with Canadian and US alerts."""
+"""Weather now, forecast, sun and air quality from Open-Meteo, with Canadian and US alerts."""
 
 from datetime import datetime
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from .. import net
 from ..net import SourceError
-from ..places import find, place_label
+from ..places import find, place_label, zone_for
 from . import command
+
+COMPASS = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+
+
+def _compass(degrees: Any) -> str:
+    if not isinstance(degrees, int | float):
+        return ""
+    return COMPASS[round((degrees % 360) / 45) % 8]
+
+
+def _aqi_label(aqi: float) -> str:
+    if aqi <= 50:
+        return "good"
+    if aqi <= 100:
+        return "moderate"
+    if aqi <= 150:
+        return "unhealthy for sensitive"
+    if aqi <= 200:
+        return "unhealthy"
+    if aqi <= 300:
+        return "very unhealthy"
+    return "hazardous"
+
 
 # Open-Meteo returns a WMO weather code, and this names it.
 WMO_CODES = {
@@ -77,7 +99,14 @@ def ec_alerts(hit: dict[str, Any]) -> list[str]:
     for feature in (data or {}).get("features") or []:
         props = feature.get("properties") or {}
         expires = props.get("expiration_datetime")
-        if props.get("status_en") == "ended" or (expires and datetime.fromisoformat(expires) < now):
+        expired = False
+        if expires:
+            try:
+                exp = datetime.fromisoformat(expires)
+                expired = exp < now if exp.tzinfo else exp.replace(tzinfo=now.tzinfo) < now
+            except ValueError:
+                expired = False
+        if props.get("status_en") == "ended" or expired:
             continue
         name = props.get("alert_name_en")
         if name and name not in names:
@@ -120,8 +149,10 @@ def with_alerts(hit: dict[str, Any], reply: str) -> str:
 
 @command(
     "weather",
-    help="weather <place>: current conditions and any weather alerts, like 'weather Tofino'. "
-    "A region picks the right town, like 'weather Paris, France'.",
+    "w",
+    "wx",
+    help="weather <place>: current conditions and alerts, like 'weather Tofino' or 'w here'. "
+    "Also accepts coordinates like 'w 49.15,-125.90'.",
     loose=True,
 )
 def weather(place: str) -> str | None:
@@ -130,21 +161,36 @@ def weather(place: str) -> str | None:
         return None
     data = open_meteo(
         hit,
-        current="temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code",
+        current="temperature_2m,apparent_temperature,relative_humidity_2m,"
+        "wind_speed_10m,wind_direction_10m,wind_gusts_10m,weather_code",
     )
     now = (data or {}).get("current")
-    if not now:
+    if not now or now.get("temperature_2m") is None:
         return None
-    reply = (
-        f"{place_label(hit)}: {WMO_CODES.get(now.get('weather_code'), 'unknown')}, "
-        f"{now['temperature_2m']:.0f}C (feels {now['apparent_temperature']:.0f}C), "
-        f"wind {now['wind_speed_10m']:.0f}km/h, humidity {now['relative_humidity_2m']:.0f}%"
-    )
+    temp = f"{now['temperature_2m']:.0f}C"
+    feels = now.get("apparent_temperature")
+    if feels is not None:
+        temp += f" (feels {feels:.0f}C)"
+    wind_parts = []
+    if now.get("wind_speed_10m") is not None:
+        wind_text = f"wind {now['wind_speed_10m']:.0f}km/h"
+        direction = _compass(now.get("wind_direction_10m"))
+        if direction:
+            wind_text += f" {direction}"
+        gusts = now.get("wind_gusts_10m")
+        if isinstance(gusts, int | float) and gusts >= now["wind_speed_10m"] + 10:
+            wind_text += f" (gust {gusts:.0f})"
+        wind_parts.append(wind_text)
+    if now.get("relative_humidity_2m") is not None:
+        wind_parts.append(f"humidity {now['relative_humidity_2m']:.0f}%")
+    tail = ", ".join([temp, *wind_parts])
+    reply = f"{place_label(hit)}: {WMO_CODES.get(now.get('weather_code'), 'unknown')}, {tail}"
     return with_alerts(hit, reply)
 
 
 @command(
     "forecast",
+    "fc",
     help="forecast <place>: three days of highs, lows, rain and wind from Open-Meteo, plus "
     "any alerts in Canada or the US.",
     loose=True,
@@ -174,6 +220,8 @@ def forecast(place: str) -> str | None:
         day = f"{datetime.fromisoformat(date):%a} {sky} {high:.0f}/{low:.0f}C"
         if chance:
             day += f", {chance:.0f}% {rain or 0:.0f}mm"
+        elif rain and rain >= 1:
+            day += f", {rain:.0f}mm"
         days.append(f"{day}, wind {wind or 0:.0f}km/h")
     if not days:
         return None
@@ -200,6 +248,39 @@ def sun(place: str) -> str | None:
     if not sunrise or not sunset:  # null above the Arctic Circle in midsummer and midwinter
         return None
     # Open-Meteo abbreviates Pacific time as GMT-7, so the name comes from zoneinfo.
-    zone = f"{net.now().astimezone(ZoneInfo(hit['timezone'])):%Z}" if hit.get("timezone") else ""
+    zone = f"{net.now().astimezone(zone_for(hit)):%Z}" if hit.get("timezone") else ""
     zone = zone or data.get("timezone_abbreviation", "local")
     return f"{place_label(hit)}: sunrise {sunrise[11:16]}, sunset {sunset[11:16]} ({zone})"
+
+
+@command(
+    "aqi",
+    "smoke",
+    help="aqi <place>: current air quality (US AQI) and PM2.5 smoke level from Open-Meteo.",
+    loose=True,
+    listed=False,
+)
+def air_quality(place: str) -> str | None:
+    hit = find(place)
+    if not hit:
+        return None
+    data = net.get_json(
+        "https://air-quality-api.open-meteo.com/v1/air-quality",
+        "Open-Meteo Air Quality",
+        params={
+            "latitude": hit["latitude"],
+            "longitude": hit["longitude"],
+            "current": "us_aqi,pm2_5,pm10",
+            "timezone": "auto",
+        },
+    )
+    now = (data or {}).get("current") if isinstance(data, dict) else None
+    if not isinstance(now, dict) or now.get("us_aqi") is None:
+        return None
+    aqi = float(now["us_aqi"])
+    parts = [f"AQI {aqi:.0f} ({_aqi_label(aqi)})"]
+    if now.get("pm2_5") is not None:
+        parts.append(f"PM2.5 {now['pm2_5']:.0f}ug/m3")
+    if now.get("pm10") is not None:
+        parts.append(f"PM10 {now['pm10']:.0f}ug/m3")
+    return f"{place_label(hit)}: {', '.join(parts)}"

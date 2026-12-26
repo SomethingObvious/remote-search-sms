@@ -1,5 +1,6 @@
 """Translation through the model when there is one, and MyMemory when there isn't."""
 
+import html
 import re
 from typing import TYPE_CHECKING
 
@@ -52,16 +53,27 @@ LANGUAGES = {
 }
 
 
-def translation_request(text: str) -> tuple[str, str, str] | None:
+CODE_TO_NAME = {code.lower(): name.capitalize() for name, code in LANGUAGES.items()}
+
+
+def translation_request(text: str, *, allow_any: bool = False) -> tuple[str, str, str] | None:
     """Split "where is the bus to french" into the words, the language and its code."""
-    match = re.fullmatch(r"(.+?)\s+(?:to|into)\s+([a-z]+)\.?", text.strip(), re.IGNORECASE)
-    code = LANGUAGES.get(match.group(2).lower()) if match else None
-    if not match or not code:
+    match = re.fullmatch(r"(.+?)\s+(?:to|into|in)\s+([a-z-]+)[.?!]*", text.strip(), re.IGNORECASE)
+    if not match:
         return None
-    return match.group(1), match.group(2).capitalize(), code
+    words, raw_lang = match.group(1), match.group(2).lower()
+    if raw_lang in LANGUAGES:
+        return words, raw_lang.capitalize(), LANGUAGES[raw_lang]
+    if raw_lang in CODE_TO_NAME:
+        return words, CODE_TO_NAME[raw_lang], raw_lang
+    if allow_any and re.fullmatch(r"[a-z]{3,20}", raw_lang):
+        return words, raw_lang.capitalize(), ""
+    return None
 
 
 def mymemory(words: str, code: str) -> str | None:
+    if not code:
+        return None
     found = net.get_json(
         "https://api.mymemory.translated.net/get",
         "MyMemory",
@@ -72,15 +84,18 @@ def mymemory(words: str, code: str) -> str | None:
         raise net.SourceError("MyMemory", "it's out of free translations for today")
     if str(found.get("responseStatus")) != "200":
         raise net.SourceError("MyMemory", str(found.get("responseDetails") or "it sent an error"))
-    return (found.get("responseData") or {}).get("translatedText") or None
+    translated = (found.get("responseData") or {}).get("translatedText")
+    return html.unescape(translated) if translated else None
 
 
 @command(
     "translate",
-    help="translate <words> to <language>, like 'translate where is the bus to french'.",
+    "tr",
+    help="translate <words> to <language>, like 'translate where is the bus to french' or "
+    "'tr hello to es'.",
 )
 def translate(text: str, answerer: "Answerer") -> str | None:
-    request = translation_request(text)
+    request = translation_request(text, allow_any=answerer.model is not None)
     if not request:
         return USAGE
     words, language, code = request

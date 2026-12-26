@@ -47,20 +47,23 @@ def command(
     """
 
     def register(run: Callable[..., str | None]) -> Callable[..., str | None]:
-        needed = [
+        params = [
             p
             for p in inspect.signature(run).parameters.values()
-            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.default is p.empty
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
         ]
-        wants = len(needed) > 1
+        wants = len(params) > 1
         REGISTERED.append(Command(words, run, help, loose, bare, listed, wants))
         return run
 
     return register
 
 
+_LOADED_MTIMES: dict[str, float] = {}
+
+
 def load_plugins(folder: Path) -> None:
-    """Import every .py file in ``folder``, so their @command functions register too."""
+    """Import every .py file in ``folder``, reloading any file whose mtime changed."""
     where = str(folder.resolve())
     # Named by folder as well, so plugin.py in two folders doesn't load as one module.
     tag = hashlib.sha256(where.encode()).hexdigest()[:8]
@@ -68,8 +71,13 @@ def load_plugins(folder: Path) -> None:
         if path.name.startswith("_"):
             continue
         name = f"remotesearch_plugin_{tag}_{path.stem}"
-        if name in sys.modules:
+        mtime = path.stat().st_mtime
+        if name in sys.modules and _LOADED_MTIMES.get(name) == mtime:
             continue
+        previous_mod = sys.modules.get(name)
+        previous_cmds = [c for c in REGISTERED if c.folder == where and c.run.__module__ == name]
+        if previous_cmds:
+            REGISTERED[:] = [c for c in REGISTERED if c not in previous_cmds]
         spec = importlib.util.spec_from_file_location(name, path)
         if not spec or not spec.loader:
             continue
@@ -79,9 +87,14 @@ def load_plugins(folder: Path) -> None:
         try:
             spec.loader.exec_module(module)
         except Exception as exc:
-            del sys.modules[name]
             del REGISTERED[registered:]  # so a retry doesn't list its commands twice
+            if previous_mod is not None:
+                sys.modules[name] = previous_mod
+                REGISTERED.extend(previous_cmds)
+            else:
+                sys.modules.pop(name, None)
             raise SystemExit(f"The plugin {path} failed to load: {exc}") from exc
+        _LOADED_MTIMES[name] = mtime
         REGISTERED[registered:] = [replace(c, folder=where) for c in REGISTERED[registered:]]
         logger.debug("Loaded the plugin %s", path.name)
 

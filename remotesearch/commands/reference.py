@@ -57,36 +57,41 @@ def wikipedia(query: str) -> str | None:
             "action": "query",
             "list": "search",
             "srsearch": query,
-            "srlimit": "1",
+            "srlimit": "3",
             "format": "json",
         },
     )
     results = (hits or {}).get("query", {}).get("search", [])
-    if not results:
-        return None
-
-    title = results[0]["title"]
-    if not looks_relevant(query, title):
-        logger.info("Skipping Wikipedia's hit %r for %r as the title doesn't match", title, query)
-        return None
-
-    # safe="" matters for titles like "AC/DC", where a bare slash splits the path.
-    path = urllib.parse.quote(title.replace(" ", "_"), safe="")
-    summary = net.get_json(f"https://en.wikipedia.org/api/rest_v1/page/summary/{path}", "Wikipedia")
-    if not summary or summary.get("type") == "disambiguation" or not summary.get("extract"):
-        return None
-    text = strip_refs(summary["extract"])
-    # Most lead sentences open with the article name, so it's only added when they
-    # don't. Every repeated character is one fewer character of answer.
-    return text if text.lower().startswith(title.lower()) else f"{title}: {text}"
+    for hit in results:
+        title = str(hit.get("title") or "")
+        if not title or not looks_relevant(query, title):
+            logger.info(
+                "Skipping Wikipedia's hit %r for %r as the title doesn't match", title, query
+            )
+            continue
+        # safe="" matters for titles like "AC/DC", where a bare slash splits the path.
+        path = urllib.parse.quote(title.replace(" ", "_"), safe="")
+        summary = net.get_json(
+            f"https://en.wikipedia.org/api/rest_v1/page/summary/{path}", "Wikipedia"
+        )
+        if not summary or summary.get("type") == "disambiguation" or not summary.get("extract"):
+            continue
+        text = strip_refs(summary["extract"])
+        # Most lead sentences open with the article name, so it's only added when they
+        # don't. Every repeated character is one fewer character of answer.
+        return text if text.lower().startswith(title.lower()) else f"{title}: {text}"
+    return None
 
 
 @command("define", "def", "dict", help="define <word>: the first meanings from Wiktionary.")
 def define(word: str) -> str | None:
     """The first sense of the first one or two parts of speech in Wiktionary's English entry."""
+    clean = word.strip().rstrip("?!.")
+    if not clean:
+        return None
     # Titles are case-sensitive, and "Albedo" only has a German entry, so a capitalized
     # word gets a second try in lower case.
-    for term in dict.fromkeys((word, word.lower())):
+    for term in dict.fromkeys((clean, clean.lower())):
         found = net.get_json(WIKTIONARY + urllib.parse.quote(term, safe=""), "Wiktionary")
         english = found.get("en") if isinstance(found, dict) else None
         if english:

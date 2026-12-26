@@ -46,15 +46,18 @@ def worst_first(event: dict[str, Any]) -> tuple[bool, bool, bool]:
 @command(
     "road",
     "roads",
+    "hwy",
+    "511",
     help="road <town or highway>: closures and events worst first, from DriveBC or the "
     "province's or state's 511, like 'road Squamish' or 'road hwy 2 AB'.",
     loose=True,
 )
 def road(text: str) -> str | None:
-    name = text.lower().strip(" .")
-    if name in HIGHWAY_NAMES:
+    name = text.lower().strip(" .?!")
+    bare = re.sub(r"\s+(?:highway|hwy)$", "", name)
+    if bare in HIGHWAY_NAMES:
         return drivebc(
-            f"Highway {HIGHWAY_NAMES[name]}", {"road_name": f"Highway {HIGHWAY_NAMES[name]}"}
+            f"Highway {HIGHWAY_NAMES[bare]}", {"road_name": f"Highway {HIGHWAY_NAMES[bare]}"}
         )
     number = HIGHWAY.fullmatch(name)
     if number:
@@ -93,11 +96,8 @@ def drivebc(label: str, filters: dict[str, Any]) -> str:
         params={"format": "json", "status": "ACTIVE", "limit": 100, **filters},
     )
     events = sorted((data or {}).get("events") or [], key=worst_first)
-    if not events:
-        return f"No DriveBC events {label.replace('Highway', 'on Highway')} right now."
     notes = [LAST_UPDATE.sub("", str(e.get("description", ""))).strip() for e in events]
-    count = f"{len(events)} event{'s' if len(events) != 1 else ''}"
-    return f"DriveBC, {label}, {count}: " + " / ".join(n for n in notes if n)
+    return road511.format_events("DriveBC", label, notes)
 
 
 def duration(seconds: float) -> str:
@@ -112,9 +112,13 @@ def duration(seconds: float) -> str:
     loose=True,
 )
 def drive(text: str) -> str | None:
-    if " to " not in text:
+    parts = re.split(r"\s+to\s+", text.strip().rstrip("?!."), maxsplit=1, flags=re.IGNORECASE)
+    if len(parts) != 2:
         return DRIVE_USAGE
-    start, end = (p.strip() for p in text.removeprefix("from ").rsplit(" to ", 1))
+    start = re.sub(r"^from\s+", "", parts[0].strip(), flags=re.IGNORECASE)
+    end = parts[1].strip()
+    if not start or not end:
+        return DRIVE_USAGE
     a, b = find(start), find(end)
     if not a or not b:
         return None

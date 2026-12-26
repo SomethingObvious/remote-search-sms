@@ -29,10 +29,16 @@ class Hit:
     url: str
 
 
-def ddgs_search(query: str) -> list[Hit]:
+def ddgs_region(news_region: str = "") -> str:
+    country, _, language = (news_region or "CA").partition(":")
+    country = country.strip().lower() or "ca"
+    language = language.strip().lower() or "en"
+    return f"{country}-{language}"
+
+
+def ddgs_search(query: str, region: str = "ca-en") -> list[Hit]:
     """Top five results from the first ddgs backend that answers."""
     from ddgs import DDGS
-    from ddgs.exceptions import DDGSException
 
     down = SourceError("the web search", "it's limiting requests")
     ready = [b for b in BACKENDS if _resting.get(b, 0) <= time.monotonic()]
@@ -43,18 +49,21 @@ def ddgs_search(query: str) -> list[Hit]:
         for n, backend in enumerate(ready):
             try:
                 rows = DDGS(timeout=net.REQUEST_TIMEOUT).text(
-                    query, region="ca-en", max_results=5, backend=backend
+                    query, region=region, max_results=5, backend=backend
                 )
-            except DDGSException as exc:
-                # ddgs reports a block as "No results found", since a blocked request
-                # gets an empty page. A real search that finds nothing at all is rare
-                # enough that it's treated the same way.
+            except Exception as exc:
+                # ddgs reports a block as "No results found" or a scraper error.
                 logger.warning("The %s search failed (%s)", backend, exc)
                 continue
             _resting.update(dict.fromkeys(ready[:n], time.monotonic() + COOLDOWN))
             return [
-                Hit(str(r.get("title", "")), str(r.get("body", "")), str(r.get("href", "")))
-                for r in rows
+                Hit(
+                    str(r.get("title") or ""),
+                    str(r.get("body") or ""),
+                    str(r.get("href") or ""),
+                )
+                for r in rows or []
+                if isinstance(r, dict)
             ]
     _resting.update(dict.fromkeys(ready, time.monotonic() + COOLDOWN))
     raise down
@@ -71,20 +80,24 @@ def brave(query: str, key: str) -> list[Hit]:
     results = ((data or {}).get("web") or {}).get("results") or []
     # Brave marks the matched words with <strong>, and those tags sit mid-sentence.
     return [
-        Hit(inline_text(r.get("title", "")), inline_text(r.get("description", "")), r["url"])
+        Hit(
+            inline_text(str(r.get("title") or "")),
+            inline_text(str(r.get("description") or "")),
+            str(r["url"]),
+        )
         for r in results
         if isinstance(r, dict) and r.get("url")
     ]
 
 
-def web_results(query: str, brave_key: str = "") -> list[Hit]:
+def web_results(query: str, brave_key: str = "", news_region: str = "") -> list[Hit]:
     """Brave's API when there's a key, and the ddgs backends without one or when it fails."""
     if brave_key:
         try:
             return brave(query, brave_key)
         except SourceError as exc:
             logger.warning("Brave Search failed (%s), so trying the other engines", exc.why)
-    return ddgs_search(query)
+    return ddgs_search(query, region=ddgs_region(news_region))
 
 
 def best_hit(query: str, hits: list[Hit]) -> Hit | None:

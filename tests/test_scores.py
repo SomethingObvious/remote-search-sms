@@ -22,8 +22,8 @@ def test_scores_by_team_name() -> None:
     with fake_web({ESPN: boards}) as calls:
         assert score("Canucks") == "VAN @ EDM, 9/29 - 10:00 PM EDT"
         assert score("blue jays") == "CIN 5 @ TOR 1, Final"
-    # Seven leagues, today and yesterday, per question.
-    assert len(calls) == 28
+    # Seven leagues, today and yesterday, cached across the second query.
+    assert len(calls) == 14
     assert calls[0] == ("https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard", {})
     assert re.fullmatch(r"\d{8}", calls[1][1]["dates"])
 

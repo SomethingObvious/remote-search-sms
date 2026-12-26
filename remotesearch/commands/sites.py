@@ -30,6 +30,7 @@ def quora(query: str, answerer: "Answerer") -> str | None:
 
 @command(
     "youtube",
+    "yt",
     help="youtube <question>: the best matching video from a web search of youtube.com.",
     listed=False,
 )
@@ -46,4 +47,4 @@ def site(text: str, answerer: "Answerer") -> str | None:
     domain, _, query = text.partition(" ")
     if "." not in domain or not query.strip():
         return None
-    return answerer.site_search(domain.lower().split("//")[-1].strip("/"), query)
+    return answerer.site_search(domain.lower().split("//")[-1].strip("/:, "), query)

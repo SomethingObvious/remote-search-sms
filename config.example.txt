@@ -2,13 +2,19 @@
 # page in your browser. config.txt is gitignored so the passwords in it stay out of the
 # repo, and an environment variable with the same name wins over any line here.
 
-# Who can ask, as phone numbers in +16045551234 form, email addresses and bare domains,
-# separated by commas. It has to be set, as nobody else ever gets an answer. A phone
-# number here turns on texting the Twilio number or the Android phone, and a carrier's
-# SMS-to-email gateway domain (like txt.bell.ca) covers texts sent to the email address.
+# Who can ask, as phone numbers in +16045551234 form (add :160 for an inReach), email
+# addresses, bare domains, or Telegram IDs like tg:123456789, separated by commas. It has
+# to be set, as nobody else ever gets an answer. A phone number here turns on texting the
+# Twilio number or the Android phone, and a carrier's SMS-to-email gateway domain (like
+# txt.bell.ca) covers texts sent to the email address.
 ALLOWED_SENDERS=+16045551234,txt.bell.ca,me@example.com
-# Your own number. Answers to gateway mail are texted here, and so is the start-up text.
+# Your own number. Answers to gateway mail are texted here, along with test texts and
+# the start-up text when email is configured.
 PHONE_TO=+16045551234
+# Optional passcode prefix. An unlisted phone number or Telegram chat can text
+# "<passcode> <question>" to get an answer and be trusted for 7 days. Useful when a
+# Garmin inReach switches gateway numbers mid-trip or when borrowing a friend's phone.
+PASSCODE=
 
 # Twilio, from https://console.twilio.com, is one way to get texts. Leave the number's
 # "A message comes in" webhook empty, since this checks for new texts itself.
@@ -23,6 +29,12 @@ TWILIO_PHONE_FROM=+15551234567
 ANDROID_URL=
 ANDROID_USER=
 ANDROID_PASSWORD=
+
+# Or a Telegram bot from @BotFather, polled over HTTPS with no webhook and no SMS fees.
+# Works on airline free-messaging Wi-Fi, Starlink, and international SIMs. Add your
+# Telegram user ID as tg:123456789 in ALLOWED_SENDERS (or message the bot once and click
+# Allow on the Activity page).
+TELEGRAM_BOT_TOKEN=
 
 # Email, read over IMAP with an app password (Google Account > Security > App passwords,
 # or appleid.apple.com for iCloud). The servers are known for Gmail, iCloud, Fastmail,
@@ -54,6 +66,9 @@ AI_BASE_URL=
 BRAVE_API_KEY=
 # The Google News edition, as a country code like GB, or CA:fr for the French one in Canada.
 NEWS_REGION=CA
+# Optional default place (town name or lat,lon) used for "weather here", "tide here", or
+# bare place commands when you haven't set a place with "loc <place>".
+DEFAULT_LOCATION=
 
 # Command words to turn off, like avy,tide if you're nowhere near mountains or the sea.
 # A word that's off goes to the web search instead. Every .py file in PLUGINS_DIR adds

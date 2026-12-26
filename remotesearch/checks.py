@@ -9,11 +9,19 @@ from typing import Any
 
 from . import ai
 from .android import Phone, PhoneError, make_phone_texter
-from .config import ANDROID_KEYS, MAIL_KEYS, TWILIO_KEYS, sender_list
+from .config import (
+    ANDROID_KEYS,
+    MAIL_KEYS,
+    TELEGRAM_KEYS,
+    TWILIO_KEYS,
+    phone_number,
+    sender_list,
+)
 from .mail import LoginError, Mailbox, MailboxError, search_terms, servers, smtp_login, split_host
 from .net import SourceError
 from .reply import Answerer
 from .search import brave
+from .telegram import Bot, TelegramError
 
 
 @dataclass(frozen=True)
@@ -29,6 +37,14 @@ class Result:
 def senders(config: dict[str, str]) -> Result:
     allowed = sender_list(config)
     if not allowed:
+        if config.get("PASSCODE", "").strip():
+            return Result("Allowed senders", True, "Passcode only.")
+        if config.get("TELEGRAM_BOT_TOKEN", "").strip():
+            return Result(
+                "Allowed senders",
+                True,
+                "None yet. Message the Telegram bot and click Allow on Activity.",
+            )
         return Result("Allowed senders", False, "Nobody is allowed yet, so nothing gets answered.")
     return Result("Allowed senders", True, ", ".join(sorted(allowed)))
 
@@ -54,11 +70,14 @@ def twilio(config: dict[str, str]) -> Result:
 
     from .sms import twilio_client
 
-    number = config.get("TWILIO_PHONE_FROM", "")
+    raw = config.get("TWILIO_PHONE_FROM", "").strip()
+    number = phone_number(raw) or raw
     try:
         owned = twilio_client(config).incoming_phone_numbers.list(phone_number=number, limit=1)
-    except (TwilioException, OSError) as exc:
+    except TwilioException as exc:
         return Result("Twilio", False, f"Twilio turned down the SID and token ({exc}).")
+    except OSError as exc:
+        return Result("Twilio", False, f"Couldn't reach Twilio ({exc}).")
     if not owned:
         return Result("Twilio", False, f"The account has no number {number or '(none set)'}.")
     return Result("Twilio", True, f"Logged in, and {number} belongs to the account.")
@@ -72,12 +91,27 @@ def android(config: dict[str, str]) -> Result:
         phone.inbox(datetime.now(UTC) - timedelta(days=1), limit=1)
     except PhoneError as exc:
         return Result("Android phone", False, f"{exc}.")
-    return Result("Android phone", True, f"Reached the phone at {phone.url}, and it lists texts.")
+    return Result(
+        "Android phone", True, f"Reached the phone at {phone.display_url}, and it lists texts."
+    )
+
+
+def telegram(config: dict[str, str]) -> Result:
+    if gap := unfinished("Telegram", TELEGRAM_KEYS, config):
+        return gap
+    bot = Bot(config["TELEGRAM_BOT_TOKEN"])
+    try:
+        info = bot.me()
+    except TelegramError as exc:
+        return Result("Telegram", False, f"{exc}.")
+    username = info.get("username")
+    label = f"@{username}" if username else "the bot"
+    return Result("Telegram", True, f"Connected as {label}.")
 
 
 def mail(config: dict[str, str]) -> Result:
-    if not any(config.get(k) for k in MAIL_KEYS):
-        return Result("Email", None, "Not set up.")
+    if gap := unfinished("Email", MAIL_KEYS, config):
+        return gap
     imap, smtp = servers(config)
     address, password = config.get("MAIL_ADDRESS", ""), config.get("MAIL_PASSWORD", "")
     box = Mailbox(address, password, imap, config.get("MAIL_FOLDER") or "INBOX")
@@ -127,17 +161,24 @@ def commands(config: dict[str, str]) -> Result:
     return Result("Commands", True, f"{len(names)} on: {' '.join(names)}")
 
 
-TEST_TEXT = "Remote search can text you. Text help to see the commands."
+TEST_TEXT = "Remote search can text you. Text ? or help to see the commands."
 
 
 def send_test_text(config: dict[str, str], via: str = "") -> str:
-    """Text PHONE_TO, returning the number, or raise ValueError saying why not.
+    """Text PHONE_TO (or the first allowed +phone), returning the number, or raise ValueError.
 
     It goes through ``via``, "Twilio" or "Android phone", or the phone when both are set up.
     """
     from .sms import make_texter, twilio_client
 
-    to = config.get("PHONE_TO", "")
+    raw_to = config.get("PHONE_TO", "").strip()
+    to = phone_number(raw_to) or raw_to
+    if not to:
+        try:
+            phones = sorted(s for s in sender_list(config) if s.startswith("+"))
+        except SystemExit:
+            phones = []
+        to = phones[0] if phones else ""
     if not to:
         raise ValueError("PHONE_TO isn't set, so there's nowhere to send a test text.")
     has_phone = via in ("", "Android phone") and all(config.get(k) for k in ANDROID_KEYS)
@@ -148,7 +189,8 @@ def send_test_text(config: dict[str, str], via: str = "") -> str:
         texter = make_phone_texter(phone)
     elif has_twilio:
         name = "Twilio"
-        texter = make_texter(twilio_client(config), config["TWILIO_PHONE_FROM"])
+        raw_from = config["TWILIO_PHONE_FROM"].strip()
+        texter = make_texter(twilio_client(config), phone_number(raw_from) or raw_from)
     else:
         what = via or "Neither Twilio nor an Android phone"
         raise ValueError(f"{what} isn't set up, so there's nothing to send a test text with.")
@@ -162,11 +204,23 @@ CHECKS: tuple[tuple[str, Callable[[dict[str, str]], Result]], ...] = (
     ("Allowed senders", senders),
     ("Twilio", twilio),
     ("Android phone", android),
+    ("Telegram", telegram),
     ("Email", mail),
     ("AI answers", model),
     ("Brave Search", brave_search),
     ("Commands", commands),
 )
+
+
+def run_one(config: dict[str, str], name: str) -> Result | None:
+    """Run a single named check, or return None if ``name`` isn't known."""
+    for check_name, check in CHECKS:
+        if check_name.lower() == name.lower():
+            try:
+                return check(config)
+            except SystemExit as exc:
+                return Result(check_name, False, str(exc))
+    return None
 
 
 def run_all(config: dict[str, str]) -> list[Result]:

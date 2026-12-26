@@ -68,7 +68,16 @@ def _evaluate(node: ast.AST) -> float:
 
 def calculate(expression: str) -> float:
     """Work out an arithmetic expression the way it'd be typed on a phone."""
-    text = expression.lower().replace("\N{MULTIPLICATION SIGN}", "*").replace("^", "**")
+    text = (
+        expression.strip()
+        .rstrip("?=")
+        .lower()
+        .replace("\N{MULTIPLICATION SIGN}", "*")
+        .replace("\N{DIVISION SIGN}", "/")
+        .replace("\N{MINUS SIGN}", "-")
+        .replace("\N{EN DASH}", "-")
+        .replace("^", "**")
+    )
     text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)  # 1,000 is one thousand
     text = re.sub(r"(?<=[\d)])\s*x\s*(?=[\d(])", "*", text)  # 3 x 4
     text = re.sub(r"(\d+(?:\.\d+)?)\s*%\s*of\b", r"(\1/100)*", text)  # 15% of 80
@@ -79,10 +88,13 @@ def calculate(expression: str) -> float:
     except SyntaxError:
         raise CalcError("that isn't an expression it can read") from None
     try:
-        return float(_evaluate(tree))
+        result = _evaluate(tree)
+        if isinstance(result, complex):
+            raise CalcError("the answer isn't a real number")
+        return float(result)
     except ZeroDivisionError:
         raise CalcError("it can't divide by zero") from None
-    except (OverflowError, ValueError):
+    except (OverflowError, ValueError, TypeError):
         raise CalcError("the answer is out of range") from None
 
 
@@ -146,17 +158,46 @@ for kind, table in {
         ("m/s",): 1,
         ("kn", "knot", "kt"): 1852 / 3600,
     },
+    "area": {
+        ("sqm", "m2", "sq m", "square metre", "square meter"): 1,
+        ("sqft", "ft2", "sq ft", "square foot", "square feet"): 0.09290304,
+        ("acre",): 4046.8564224,
+        ("ha", "hectare"): 10000,
+        ("sqkm", "km2", "sq km"): 1_000_000,
+        ("sqmi", "mi2", "sq mi"): 2_589_988.110336,
+    },
+    "pressure": {
+        ("pa", "pascal"): 1,
+        ("hpa", "mbar", "millibar"): 100,
+        ("kpa",): 1000,
+        ("bar",): 100_000,
+        ("psi",): 6894.757293168,
+        ("inhg",): 3386.389,
+    },
 }.items():
     for names, size in table.items():
         for name in names:
             UNITS[name] = (kind, size)
 TEMPERATURES = {"c": "C", "celsius": "C", "f": "F", "fahrenheit": "F", "k": "K", "kelvin": "K"}
+# Common ISO 4217 currency codes so unknown 3-letter words ("ton", "mps") don't hit Frankfurter.
+CURRENCIES = frozenset(
+    """aud bgn brl cad chf cny czk dkk eur gbp hkd huf idr ils inr isk jpy krw mxn myr nok nzd
+    php pln ron sek sgd thb try usd zar""".split()  # noqa: SIM905
+)
 CONVERSION = re.compile(r"(-?[\d,]*\.?\d+)\s*(.+?)\s+(?:to|in|into)\s+(.+)", re.IGNORECASE)
+# Implicit math: must contain at least one arithmetic operator/percent and only math characters.
+IMPLICIT_MATH = re.compile(r"^[\d\s.,()+\-*/^%\u00d7\u00f7\u2212]+=?$")
 
 
 def _unit(name: str) -> str:
     """Normalize a unit name, so "Miles", "mile" and "mi." all read the same."""
-    name = name.lower().strip(" .").replace("degrees ", "").replace("\N{DEGREE SIGN}", "")
+    name = (
+        name.lower()
+        .replace("degrees ", "")
+        .replace("deg ", "")
+        .replace("\N{DEGREE SIGN}", "")
+        .strip(" .?!")
+    )
     if name in UNITS or name in TEMPERATURES:
         return name
     return name[:-1] if name.endswith("s") and name[:-1] in UNITS else name
@@ -168,6 +209,10 @@ def _temperature(value: float, src: str, dst: str) -> float:
 
 
 def _currency(value: float, src: str, dst: str) -> str | None:
+    if src == dst:
+        return f"{number_text(value)} {src} = {value:,.2f} {dst}"
+    if value <= 0:
+        return "Currency amounts have to be above zero."
     rates = net.get_json(
         "https://api.frankfurter.dev/v1/latest",
         "Frankfurter",
@@ -182,14 +227,56 @@ def _currency(value: float, src: str, dst: str) -> str | None:
     return f"{number_text(value)} {src} = {rate:,.2f} {dst} (ECB rate for {rates.get('date')})"
 
 
+def _format_converted(raw: float) -> str:
+    if raw != 0 and abs(raw) < 0.001:
+        return f"{raw:.6g}"
+    return number_text(round(raw, 4))
+
+
+def implicit_convert(text: str) -> str | None:
+    """Convert unambiguous unit/temperature queries typed without the 'convert' word."""
+    match = CONVERSION.fullmatch(text.strip().rstrip("?!"))
+    if not match:
+        return None
+    src, dst = _unit(match.group(2)), _unit(match.group(3))
+    if (src in TEMPERATURES and dst in TEMPERATURES) or (
+        src in UNITS and dst in UNITS and UNITS[src][0] == UNITS[dst][0]
+    ):
+        return convert(text)
+    if src in CURRENCIES and dst in CURRENCIES:
+        return convert(text)
+    return None
+
+
+def implicit_calc(text: str) -> str | None:
+    """Evaluate plain arithmetic typed without 'calc', like '(3+4)*2' or '15% of 80'."""
+    cleaned = text.strip().rstrip("?=")
+    if not cleaned:
+        return None
+    has_percent = bool(re.search(r"\d\s*%\s*of\s+\d", cleaned, re.IGNORECASE))
+    if not has_percent:
+        if not IMPLICIT_MATH.fullmatch(cleaned):
+            return None
+        if not any(op in cleaned for op in "+*/^\u00d7\u00f7") and not re.search(
+            r"\d\s*[-\u2212]\s*\d", cleaned
+        ):
+            return None
+    try:
+        return f"{cleaned} = {number_text(calculate(cleaned))}"
+    except CalcError:
+        return None
+
+
 @command(
     "convert",
-    help="convert <amount> <unit> to <unit>: length, weight, volume, speed, temperature or "
-    "currency, like 'convert 10 km to mi' or 'convert 50 usd to cad'.",
+    "conv",
+    "fx",
+    help="convert <amount> <unit> to <unit>: length, weight, volume, speed, area, pressure, "
+    "temperature or currency, like 'convert 10 km to mi'.",
     loose=True,
 )
 def convert(text: str) -> str | None:
-    match = CONVERSION.fullmatch(text.strip())
+    match = CONVERSION.fullmatch(text.strip().rstrip("?!"))
     if not match:
         return None
     value = float(match.group(1).replace(",", ""))
@@ -201,8 +288,12 @@ def convert(text: str) -> str | None:
         (kind, size), (other, target) = UNITS[src], UNITS[dst]
         if kind != other:
             return f"Can't convert {kind} to {other}."
-        amount = number_text(round(value * size / target, 4))
+        amount = _format_converted(value * size / target)
         return f"{number_text(value)} {match.group(2)} = {amount} {match.group(3)}"
-    if re.fullmatch(r"[a-z]{3}", src) and re.fullmatch(r"[a-z]{3}", dst):
+    if (
+        re.fullmatch(r"[a-z]{3}", src)
+        and re.fullmatch(r"[a-z]{3}", dst)
+        and (src in CURRENCIES or dst in CURRENCIES)
+    ):
         return _currency(value, src.upper(), dst.upper())
     return None

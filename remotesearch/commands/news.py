@@ -42,10 +42,16 @@ def headlines(topic: str, params: dict[str, str]) -> str | None:
         root = ElementTree.fromstring(feed)  # noqa: S314
     except ElementTree.ParseError:
         raise SourceError("Google News", "its feed wasn't readable") from None
-    titles = [t.strip() for t in (i.findtext("title") for i in root.iter("item")) if t]
+    titles = [
+        t.strip() for t in (i.findtext("title") for i in root.iter("item")) if t and t.strip()
+    ]
     if not titles:
         return None
-    return " ".join(f"{n}) {t}." for n, t in enumerate(titles[:MAX_HEADLINES], 1))
+
+    def ended(title: str) -> str:
+        return title if title.endswith((".", "?", "!")) else f"{title}."
+
+    return " ".join(f"{n}) {ended(t)}" for n, t in enumerate(titles[:MAX_HEADLINES], 1))
 
 
 @command(

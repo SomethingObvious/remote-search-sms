@@ -49,7 +49,11 @@ def test_business_skips_the_wrong_place() -> None:
 
 
 def test_business_waits_a_second_between_nominatim_calls() -> None:
-    with patch("remotesearch.net.session") as session, patch("time.sleep") as sleep:
+    with (
+        patch("remotesearch.net.session") as session,
+        patch("time.monotonic", side_effect=[100.0, 100.0, 100.05, 101.0]),
+        patch("time.sleep") as sleep,
+    ):
         session.return_value.get.return_value.status_code = 200
         session.return_value.get.return_value.json.return_value = []
         hours("first place")

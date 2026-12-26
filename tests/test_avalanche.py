@@ -89,7 +89,8 @@ def test_unrated_and_closed_zones_say_so() -> None:
         reply = avalanche("Lake Placid")
     assert reply is not None
     assert reply.endswith("Adirondack Park is out of season, so there's no forecast.")
-    assert len(calls) == 2  # no forecast to fetch for a zone that's out of season
+    # Map layer is TTL-cached from the Snoqualmie query, and no forecast is fetched out of season.
+    assert len(calls) == 1
 
 
 def test_places_outside_any_zone_or_country() -> None:

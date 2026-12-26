@@ -10,8 +10,10 @@ MOST_PAGES = 6  # nobody pages through a novel by SMS
 
 # Rogers puts "Rogers MMS" in front of the text itself, but a bare "Rogers" only
 # counts as noise on its own line, or "who is Fred Rogers" would lose its answer.
+# Garmin inReach appends a tracking URL when location sharing is enabled.
 CARRIER_NOISE = re.compile(
-    r"Rogers MMS|^\s*Rogers\s*$|This message is brought to you by[^\n]*|Sent from my \w+",
+    r"Rogers MMS|^\s*Rogers\s*$|This message is brought to you by[^\n]*"
+    r"|Sent from my [^\n]*|https?://(?:inreachlink\.com|inreach\.garmin\.com)/\S+",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -30,7 +32,10 @@ def clean_query(text: str) -> str:
 
 
 def html_to_text(markup: str) -> str:
-    return clean_query(BeautifulSoup(markup, "html.parser").get_text("\n"))
+    soup = BeautifulSoup(markup, "html.parser")
+    for tag in soup(["style", "script", "head"]):
+        tag.decompose()
+    return clean_query(soup.get_text("\n"))
 
 
 def inline_text(markup: str) -> str:
@@ -54,8 +59,24 @@ def content_words(text: str) -> set[str]:
     return {w for w in words(text) if len(w) >= 3 and w not in STOPWORDS}
 
 
+INFLECTIONS = ("s", "es", "ed", "d", "er", "ers", "ing", "ings", "ly", "y", "ies", "ied")
+
+
 def _shares_stem(a: str, b: str) -> bool:
-    return a == b or (len(a) >= 4 and a[:4] == b[:4])  # purify and purified, not hike and hiking
+    if a == b:
+        return True
+    short, long = (a, b) if len(a) <= len(b) else (b, a)
+    if len(short) < 4:
+        return False
+    if len(short) >= 5 and a[:5] == b[:5]:
+        return True
+    if long.startswith(short) and long[len(short) :] in INFLECTIONS:
+        return True
+    # Also match paired inflections sharing a 4+ letter root, like purify/purified.
+    prefix = 0
+    while prefix < len(short) and a[prefix] == b[prefix]:
+        prefix += 1
+    return prefix >= 4 and a[prefix:] in INFLECTIONS and b[prefix:] in INFLECTIONS
 
 
 def looks_relevant(query: str, title: str) -> bool:
@@ -100,6 +121,21 @@ SMS_PUNCTUATION = str.maketrans(
         "\N{LEFT DOUBLE QUOTATION MARK}": '"',
         "\N{RIGHT DOUBLE QUOTATION MARK}": '"',
         "\N{MINUS SIGN}": "-",
+        "\N{MULTIPLICATION SIGN}": "x",
+        "\N{DIVISION SIGN}": "/",
+        "\N{VULGAR FRACTION ONE HALF}": "1/2",
+        "\N{VULGAR FRACTION ONE QUARTER}": "1/4",
+        "\N{VULGAR FRACTION THREE QUARTERS}": "3/4",
+        "\N{EURO SIGN}": "EUR",
+        "\N{LATIN SMALL LIGATURE OE}": "oe",
+        "\N{LATIN CAPITAL LIGATURE OE}": "OE",
+        "\N{LATIN SMALL LETTER L WITH STROKE}": "l",
+        "\N{LATIN CAPITAL LETTER L WITH STROKE}": "L",
+        "\N{LATIN SMALL LETTER D WITH STROKE}": "d",
+        "\N{LATIN CAPITAL LETTER D WITH STROKE}": "D",
+        "\N{LATIN SMALL LETTER ETH}": "d",
+        "\N{LATIN SMALL LETTER THORN}": "th",
+        "\N{MICRO SIGN}": "u",
         "`": "'",
         "[": "(",
         "]": ")",
@@ -109,15 +145,22 @@ SMS_PUNCTUATION = str.maketrans(
         "|": "/",
         "\\": "/",
         "\r": "",
+        "\f": " ",
     }
 )
+
+
+def _is_ipa(char: str) -> bool:
+    cp = ord(char)
+    return 0x0250 <= cp <= 0x02FF or 0x1D00 <= cp <= 0x1DBF
 
 
 def sms_text(text: str) -> str:
     """Fold text into GSM-7, keeping the accents it has (like é) and dropping the rest.
 
-    Text with letters that have no GSM-7 form, like Japanese or Hindi, is sent as it is
-    instead, as folding would empty it. That bills as UCS-2, but an answer beats none.
+    Text in a script GSM-7 can't hold (like Japanese or Hindi) is sent as it is instead,
+    as folding would empty it. Stray IPA phonetic symbols in an English reply are dropped
+    rather than bumping the whole text into UCS-2.
     """
     text = text.translate(SMS_PUNCTUATION)
     out = []
@@ -128,21 +171,30 @@ def sms_text(text: str) -> str:
             out.append("-")
         else:
             plain = unicodedata.normalize("NFKD", c).encode("ascii", "ignore").decode("ascii")
-            if not plain and unicodedata.category(c).startswith("L"):
-                return text
+            if unicodedata.category(c).startswith("L"):
+                if _is_ipa(c):
+                    continue
+                if not plain:
+                    return text
             out.append(plain)
     return "".join(out)
 
 
+def is_gsm7(text: str) -> bool:
+    return all(c in GSM7_BASIC or c in GSM7_EXTENSION for c in text)
+
+
+def sms_units(text: str) -> int:
+    """Carrier billing units: GSM-7 septets (extension chars count twice) or UTF-16 code units."""
+    if is_gsm7(text):
+        return len(text) + sum(c in GSM7_EXTENSION for c in text)
+    return len(text.encode("utf-16-le")) // 2
+
+
 def sms_segments(text: str) -> int:
     """How many SMS a carrier bills ``text`` as, going by its encoding and length."""
-    if all(c in GSM7_BASIC or c in GSM7_EXTENSION for c in text):
-        units = len(text) + sum(c in GSM7_EXTENSION for c in text)
-        single, multi = 160, 153
-    else:
-        # UCS-2 counts UTF-16 code units, so an emoji takes two.
-        units = len(text.encode("utf-16-le")) // 2
-        single, multi = 70, 67
+    units = sms_units(text)
+    single, multi = (160, 153) if is_gsm7(text) else (70, 67)
     return 1 if units <= single else -(-units // multi)
 
 
@@ -151,8 +203,23 @@ def more_marker(page: int, total: int) -> str:
     return f" (more {page}/{total})"
 
 
+def _fit(text: str, budget: int, gsm7: bool) -> str:
+    """Longest prefix of ``text`` that fits in ``budget`` carrier units."""
+    if gsm7 and not any(c in GSM7_EXTENSION for c in text[:budget]):
+        return text[:budget]
+    used = 0
+    end = 0
+    for ch in text:
+        cost = (2 if ch in GSM7_EXTENSION else 1) if gsm7 else (2 if ord(ch) > 0xFFFF else 1)
+        if used + cost > budget:
+            break
+        used += cost
+        end += 1
+    return text[:end]
+
+
 def paginate(text: str, limit: int, most: int = MOST_PAGES) -> list[str]:
-    """Split ``text`` into pages of at most ``limit`` characters, each but the last marked.
+    """Split ``text`` into pages of at most ``limit`` units, each but the last marked.
 
     Past ``most`` pages the last one is cut short with '...'.
     """
@@ -161,12 +228,20 @@ def paginate(text: str, limit: int, most: int = MOST_PAGES) -> list[str]:
     if room < 20:  # too small to page, so it's just cut
         return [truncate(text, limit)]
     pages: list[str] = []
-    while len(text) > limit and len(pages) < most - 1:
-        cut = text[:room]
+    while sms_units(text) > limit and len(pages) < most - 1:
+        cut = _fit(text, room, is_gsm7(text))
         if " " in cut:
             cut = cut.rsplit(" ", 1)[0]
+        if not cut:
+            cut = text[:1]
         pages.append(cut.rstrip())
         text = text[len(cut) :].lstrip()
-    pages.append(truncate(text, limit))
+    if sms_units(text) > limit:
+        cut = _fit(text, max(limit - 3, 0), is_gsm7(text))
+        if " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+        pages.append((cut.rstrip() + "...") if limit > 3 else cut)
+    else:
+        pages.append(text)
     total = len(pages)
     return [p + more_marker(n, total) for n, p in enumerate(pages[:-1], 1)] + pages[-1:]

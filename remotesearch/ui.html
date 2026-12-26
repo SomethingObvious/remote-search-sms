@@ -217,6 +217,21 @@ h2 { font: 700 22px/1.1 var(--label); text-transform: uppercase; letter-spacing:
 .field.changed label::after { content: ""; display: inline-block; width: 7px; height: 7px; margin-left: 8px; border-radius: 50%; background: var(--signal); vertical-align: middle; }
 .hint { grid-column: 2; margin: 0; font-size: 13.5px; color: var(--ink-3); max-width: 64ch; }
 .saved-tag { font: 700 12px/1 var(--label); letter-spacing: 0.08em; text-transform: uppercase; color: var(--ok); white-space: nowrap; }
+.secret-btn { appearance: none; border: 0; background: none; padding: 2px 4px; cursor: pointer; font: 700 12px/1 var(--label); letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-3); white-space: nowrap; }
+.secret-btn:hover { color: var(--ink); }
+.secret-btn.clear:hover { color: var(--fail); }
+.blocked-box { margin: 0 0 28px; padding: 14px 16px; border: 2px solid var(--signal); border-radius: 6px; background: var(--paper); }
+.blocked-box h2 { margin: 0 0 6px; font-size: 20px; }
+.blocked-box .hint-line { margin: 0 0 10px; font-size: 13.5px; color: var(--ink-2); }
+.blocked-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.blocked-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding-top: 8px; border-top: 1px solid var(--rule-soft); }
+.blocked-list li:first-child { border-top: 0; padding-top: 0; }
+.blocked-list .who { font: 700 14px/1.3 var(--mono); }
+.blocked-list .via { font: 700 12px/1 var(--label); letter-spacing: 0.07em; text-transform: uppercase; color: var(--ink-3); }
+.blocked-list .preview { color: var(--ink-2); font-size: 14px; flex: 1; min-width: 140px; }
+.limit-pick { display: flex; gap: 6px; align-items: center; }
+.limit-pick button { appearance: none; border: 1.5px solid var(--rule-soft); background: transparent; border-radius: 14px; padding: 3px 9px; cursor: pointer; font: 700 12px/1 var(--label); letter-spacing: 0.05em; text-transform: uppercase; color: var(--ink-2); }
+.limit-pick button[aria-pressed="true"] { border-color: var(--rule); background: var(--rule); color: var(--paper); }
 
 .savebar {
   position: fixed; left: 50%; bottom: 20px; transform: translate(-50%, 140%);
@@ -360,23 +375,23 @@ code { font: 0.92em var(--mono); background: rgb(64 112 184 / 0.09); padding: 1p
       </div>
     </div>
     <div class="status" id="status" data-state="stopped" aria-live="polite"><span class="dot"></span><span id="status-text">Not Running</span></div>
-    <label class="dry-toggle"><input type="checkbox" id="dry"> Dry run</label>
+    <label class="dry-toggle" title="Log replies instead of sending texts or emails"><input type="checkbox" id="dry"> Dry run</label>
     <button class="btn on-cover" id="run">Start</button>
   </div>
   <nav class="tabs" role="tablist" aria-label="Pages">
-    <button class="tab" role="tab" data-page="setup" aria-selected="true">Setup <span class="num">1</span></button>
-    <button class="tab" role="tab" data-page="try" aria-selected="false">Try It <span class="num">2</span></button>
-    <button class="tab" role="tab" data-page="activity" aria-selected="false">Activity <span class="num">3</span></button>
-    <button class="tab" role="tab" data-page="commands" aria-selected="false">Commands <span class="num">4</span></button>
+    <button class="tab" id="tab-setup" role="tab" data-page="setup" aria-controls="page-setup" aria-selected="true">Setup <span class="num">1</span></button>
+    <button class="tab" id="tab-try" role="tab" data-page="try" aria-controls="page-try" aria-selected="false">Try It <span class="num">2</span></button>
+    <button class="tab" id="tab-activity" role="tab" data-page="activity" aria-controls="page-activity" aria-selected="false">Activity <span class="num">3</span></button>
+    <button class="tab" id="tab-commands" role="tab" data-page="commands" aria-controls="page-commands" aria-selected="false">Commands <span class="num">4</span></button>
   </nav>
 </header>
 
 <main>
-  <section class="page" id="page-setup" role="tabpanel" aria-label="Setup">
+  <section class="page" id="page-setup" role="tabpanel" aria-labelledby="tab-setup">
     <div class="folio" aria-hidden="true">1</div>
     <div class="page-head">
       <h1>Setup</h1>
-      <p class="lede">Fill these in from the top. Who can ask, then at least one way in, Twilio or an Android phone for texts, or an email address for carrier gateways. Check each part before you start it.</p>
+      <p class="lede">Fill these in from the top. Who can ask, then at least one way in: Twilio, an Android phone, Telegram, or an email address. Check each part before you start it.</p>
     </div>
     <p class="saved-to"><span class="label">Saved To</span> <span class="path" id="config-path"></span></p>
     <div id="setup-notice"></div>
@@ -386,7 +401,7 @@ code { font: 0.92em var(--mono); background: rgb(64 112 184 / 0.09); padding: 1p
     </div>
   </section>
 
-  <section class="page" id="page-try" role="tabpanel" aria-label="Try It" hidden>
+  <section class="page" id="page-try" role="tabpanel" aria-labelledby="tab-try" hidden>
     <div class="folio" aria-hidden="true">2</div>
     <div class="page-head">
       <h1>Try It</h1>
@@ -394,7 +409,15 @@ code { font: 0.92em var(--mono); background: rgb(64 112 184 / 0.09); padding: 1p
     </div>
     <div class="try">
       <div class="phone">
-        <div class="phone-top"><span class="label">Your Phone</span><button class="btn quiet" id="clear-thread">Clear</button></div>
+        <div class="phone-top">
+          <span class="label">Your Phone</span>
+          <div class="limit-pick" role="group" aria-label="Preview size">
+            <button type="button" data-limit="" aria-pressed="true">Default</button>
+            <button type="button" data-limit="300" aria-pressed="false">300 SMS</button>
+            <button type="button" data-limit="160" aria-pressed="false">160 inReach</button>
+          </div>
+          <button class="btn quiet" id="clear-thread">Clear</button>
+        </div>
         <div class="thread" id="thread" aria-live="polite">
           <p class="empty-thread" id="empty-thread">Nothing asked yet. Type a question below, or pick one of the examples.</p>
         </div>
@@ -418,13 +441,14 @@ code { font: 0.92em var(--mono); background: rgb(64 112 184 / 0.09); padding: 1p
     </div>
   </section>
 
-  <section class="page" id="page-activity" role="tabpanel" aria-label="Activity" hidden>
+  <section class="page" id="page-activity" role="tabpanel" aria-labelledby="tab-activity" hidden>
     <div class="folio" aria-hidden="true">3</div>
     <div class="page-head">
       <h1>Activity</h1>
       <p class="lede">What was asked and what went back while it ran from this page. The newest come first, and anything you haven't seen yet is marked.</p>
     </div>
     <div id="activity-notice"></div>
+    <div id="blocked-wrap"></div>
     <div class="runbar"><span class="state" id="run-state">Not Running</span><span class="path" id="run-since"></span></div>
     <table class="board">
       <thead><tr><th class="label">Time</th><th class="label">From</th><th class="label">Question</th><th class="label">First Text Back</th><th class="label"><span class="sr">Sent</span></th></tr></thead>
@@ -434,17 +458,18 @@ code { font: 0.92em var(--mono); background: rgb(64 112 184 / 0.09); padding: 1p
     <ul class="log" id="log"></ul>
   </section>
 
-  <section class="page" id="page-commands" role="tabpanel" aria-label="Commands" hidden>
+  <section class="page" id="page-commands" role="tabpanel" aria-labelledby="tab-commands" hidden>
     <div class="folio" aria-hidden="true">4</div>
     <div class="page-head">
       <h1>Commands</h1>
       <p class="lede">The first word of a text picks one of these, and anything else is a web search. A command that's off is searched for too, so turn off the ones you'll never use.</p>
     </div>
+    <div id="commands-notice"></div>
     <table class="ref">
       <thead><tr><th class="label">On</th><th class="label">Command</th><th class="label also">Also</th><th class="label">What It Does</th></tr></thead>
       <tbody id="ref"></tbody>
     </table>
-    <p class="footnote">To add your own, copy <code>plugins/example.py</code> in the folder it runs from, change the word and what it returns, and restart. Each one gets the rest of the text and returns the answer.</p>
+    <p class="footnote">To add your own, copy <code>plugins/example.py</code> into your plugins folder, change the word and what it returns, and restart. Each one gets the rest of the text and returns the answer.</p>
   </section>
 </main>
 
@@ -462,11 +487,11 @@ const TOKEN = document.querySelector('meta[name="token"]').content;
 const SECTIONS = {
   "Who Can Ask": {
     check: "Allowed senders",
-    intro: "Only these ever get an answer, and everyone else is ignored. Your own number turns on texting the Twilio number or the Android phone, and your carrier's gateway domain covers texts sent to the email address.",
+    intro: "Only these ever get an answer, and everyone else is ignored (unless they include your optional PASSCODE). Add :160 after an inReach number to cap it at one satellite message while keeping 300 for your phone.",
   },
   "Twilio": {
     check: "Twilio",
-    intro: "The number you text. Leave its \"A message comes in\" webhook empty, as this checks for new texts itself. Twilio bills every text in and out, and a US number needs A2P 10DLC registration before it can text US phones.",
+    intro: "The number you text. Leave its \"A message comes in\" webhook empty, as this checks for new texts itself. Twilio bills every text in and out, and US numbers (plus Canadian numbers bought since March 2025) need A2P 10DLC registration.",
     links: [["Open the Twilio Console", "https://console.twilio.com"]],
     testText: true,
   },
@@ -475,6 +500,11 @@ const SECTIONS = {
     intro: "Or an old Android phone with a SIM, left at home on this network and plugged in. Install SMS Gateway for Android, turn on Local Server and start it, then copy the address, username and password from that card. Texts cost what the phone's plan charges, and there's nothing to register. Turn off RCS chats in its messages app, or texts from phones with RCS never reach it, and turn off battery optimization for the app.",
     links: [["Get SMS Gateway for Android", "https://sms-gate.app"]],
     testText: true,
+  },
+  "Telegram": {
+    check: "Telegram",
+    intro: "Free bot transport with no webhook and no SMS fees. Create a bot with @BotFather, paste its token here, and add your Telegram user ID as tg:123456789 (or message the bot once and click Allow on Activity). Works on airline free-messaging Wi-Fi and Starlink.",
+    links: [["Open BotFather", "https://t.me/BotFather"]],
   },
   "Email": {
     check: "Email",
@@ -499,14 +529,21 @@ const SECTIONS = {
 };
 const EXAMPLES = [
   ["tide Tofino", "next highs and lows"],
-  ["weather Whistler", "now, with any alerts"],
+  ["w 49.15,-125.90", "weather by GPS coordinates"],
   ["avy Rogers Pass", "avalanche danger"],
   ["road coquihalla", "closures and events"],
-  ["convert 50 usd to cad", "with the ECB rate"],
-  ["score canucks", "live, final or next"],
+  ["aqi Kelowna", "air quality and smoke"],
+  ["50 usd to cad", "currency with ECB rate"],
+  ["score nhl", "live, final or next games"],
   ["how long to boil water to purify it", "a web search"],
   ["help", "the command list"],
 ];
+
+const GSM7_CHARS = new Set(
+  "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡" +
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà^{}\\[~]|€\f"
+);
+function isGsm7(text) { for (const ch of text) if (!GSM7_CHARS.has(ch)) return false; return true; }
 
 let state = null;
 let changes = {};
@@ -514,6 +551,11 @@ let checks = {};
 let seen = new Set(JSON.parse(sessionStorageGet("seen") || "[]"));
 let page = "setup";
 let tally = { texts: 0, segments: 0 };
+let tryLimit = null;
+let disconnected = "";
+let lastBoardSig = "";
+let lastBlockedSig = "";
+let lastLogSig = "";
 
 function sessionStorageGet(key) {
   try { return sessionStorage.getItem(key); } catch { return null; }
@@ -642,7 +684,7 @@ function renderSetup() {
       result ? mark(kindOf(result.ok)) : h("span", { class: "blank" })));
 
     const head = h("div", { class: "section-head" }, h("span", { class: "n", text: n }), h("h2", { text: name }), h("span", { class: "grow" }));
-    if (info.check) head.append(h("button", { class: "btn", onclick: (e) => runChecks(e.currentTarget) }, "Check"));
+    if (info.check) head.append(h("button", { class: "btn", onclick: (e) => runChecks(e.currentTarget, info.check) }, "Check"));
     if (info.testText) head.append(h("button", { class: "btn", onclick: (e) => sendTestText(e.currentTarget, info.check) }, "Send Test Text"));
     const section = h("section", { class: "section", id }, head, h("p", { class: "intro" }, info.intro || "",
       (info.links || []).flatMap(([label, href]) => [" ", h("a", { href, target: "_blank", rel: "noopener noreferrer", text: label }), "."])));
@@ -660,22 +702,58 @@ function renderSetup() {
 function field(f) {
   const id = `f-${f.key}`;
   const changed = f.key in changes;
+  const clearing = f.secret && changed && changes[f.key] === "";
   const input = h("input", {
     id, name: f.key, spellcheck: "false", autocomplete: "off", disabled: f.fromEnv,
     type: f.secret ? "password" : "text",
-    placeholder: f.secret && f.saved ? "Saved. Type a new one to replace it." : "",
+    placeholder: clearing
+      ? "Will be cleared when you save."
+      : f.secret && f.saved ? "Saved. Type a new one to replace it." : "",
     "aria-describedby": `${id}-hint`,
     oninput: (e) => {
       const value = e.target.value;
+      const wasClearing = f.secret && changes[f.key] === "";
       if (f.secret ? value === "" : value === f.value) delete changes[f.key];
       else changes[f.key] = value;
       e.target.closest(".field").classList.toggle("changed", f.key in changes);
       updateSavebar();
+      if (wasClearing && !(f.key in changes)) renderSetup();
     },
   });
   input.value = changed ? changes[f.key] : f.value;
   const control = h("div", { class: "control" }, input);
-  if (f.secret && f.saved && !changed) control.append(h("span", { class: "saved-tag", text: "Saved" }));
+  if (f.secret && !f.fromEnv) {
+    control.append(h("button", {
+      type: "button", class: "secret-btn", text: "Show",
+      onclick: (e) => {
+        const show = input.type === "password";
+        input.type = show ? "text" : "password";
+        e.currentTarget.textContent = show ? "Hide" : "Show";
+      },
+    }));
+  }
+  if (f.secret && f.saved && !changed) {
+    control.append(h("span", { class: "saved-tag", text: "Saved" }));
+    if (!f.fromEnv) {
+      control.append(h("button", {
+        type: "button", class: "secret-btn clear", text: "Clear",
+        onclick: () => {
+          changes[f.key] = "";
+          updateSavebar();
+          renderSetup();
+        },
+      }));
+    }
+  } else if (clearing) {
+    control.append(h("button", {
+      type: "button", class: "secret-btn", text: "Keep",
+      onclick: () => {
+        delete changes[f.key];
+        updateSavebar();
+        renderSetup();
+      },
+    }));
+  }
   return h("div", { class: `field${changed ? " changed" : ""}` },
     h("label", { for: id, text: f.label }), control, h("p", { class: "hint", id: `${id}-hint`,
       text: f.fromEnv ? `The ${f.key} environment variable sets this, and it wins over anything saved here.` : f.hint }));
@@ -705,14 +783,22 @@ async function save(button) {
   });
 }
 
-async function runChecks(button) {
+async function runChecks(button, name = "") {
   await busy(button, async () => {
     if (Object.keys(changes).length) await saveChanges();
-    const { results } = await api("/api/check");
-    checks = Object.fromEntries(results.map((r) => [r.name, r]));
+    const { results } = await api("/api/check", name ? { name } : {});
+    if (name) {
+      for (const r of results) checks[r.name] = r;
+    } else {
+      checks = Object.fromEntries(results.map((r) => [r.name, r]));
+    }
     renderSetup();
     const failed = results.filter((r) => r.ok === false).length;
-    toast(failed ? `${failed} ${failed === 1 ? "part needs" : "parts need"} fixing. Each says why under its heading.` : "Everything that's set up works.", failed > 0);
+    if (name && results.length === 1) {
+      toast(results[0].detail, results[0].ok === false);
+    } else {
+      toast(failed ? `${failed} ${failed === 1 ? "part needs" : "parts need"} fixing. Each says why under its heading.` : "Everything that's set up works.", failed > 0);
+    }
   });
 }
 
@@ -742,12 +828,14 @@ async function ask(question) {
   thread.append(wait);
   thread.scrollTop = thread.scrollHeight;
   try {
-    const { pages, limit } = await api("/api/ask", { question });
+    const payload = tryLimit ? { question, limit: tryLimit } : { question };
+    const { pages, limit } = await api("/api/ask", payload);
     wait.remove();
     pages.forEach((p, i) => {
+      const enc = isGsm7(p.text) ? "GSM-7" : "UCS-2";
       thread.append(h("div", { class: "bubble in", text: p.text }));
-      thread.append(h("div", { class: `meta${p.segments > 2 ? " over" : ""}`,
-        text: `Text ${i + 1} of ${pages.length} · ${p.chars} characters · ${p.segments} segment${p.segments === 1 ? "" : "s"}` }));
+      thread.append(h("div", { class: `meta${p.segments > 2 || enc === "UCS-2" ? " over" : ""}`,
+        text: `Text ${i + 1} of ${pages.length} · ${p.chars} chars · ${p.segments} seg${p.segments === 1 ? "" : "s"} · ${enc}` }));
     });
     tally.texts += 1;
     tally.segments += pages[0].segments;
@@ -774,6 +862,15 @@ function cost(r) {
 }
 function rowKey(r) { return `${r.at}|${r.sender}|${r.question}`; }
 
+async function allowBlocked(button, sender) {
+  await busy(button, async () => {
+    state = await api("/api/allow", { sender });
+    lastBlockedSig = "";
+    renderAll();
+    toast(`Allowed ${sender}${state.restartNeeded ? ". Restart to update email filters." : "."}`);
+  });
+}
+
 function renderActivity() {
   const running = state.running;
   const status = document.getElementById("status");
@@ -788,54 +885,103 @@ function renderActivity() {
 
   const notice = document.getElementById("activity-notice");
   notice.replaceChildren();
+  if (disconnected) notice.append(h("div", { class: "notice fail", role: "alert" }, mark("fail"), h("p", { text: disconnected })));
   if (state.error) notice.append(h("div", { class: "notice fail", role: "alert" }, mark("fail"), h("p", { text: state.error })));
   if (state.restartNeeded) notice.append(h("div", { class: "notice signal" }, h("p", { text: "The settings changed while it was running. Stop and start it again to use them." })));
 
-  const board = document.getElementById("board");
-  const rows = state.recent.map((r) => {
-    const fresh = !seen.has(rowKey(r));
-    return h("tr", { class: fresh ? "fresh" : "" },
-      h("td", { class: "when", text: time(r.at) }),
-      h("td", { class: "who", text: r.sender }),
-      h("td", { class: "q", text: r.question }),
-      h("td", { class: "a" }, r.reply, h("span", { class: "cost", text: cost(r) })),
-      h("td", { class: "sent", title: r.sent ? "Sent" : "Not sent" }, mark(r.sent ? "ok" : "fail")));
-  });
-  if (!rows.length) {
-    rows.push(h("tr", { class: "none" }, h("td", { colspan: "5", text: running
-      ? "Nothing asked yet. Text it a question or email one, and it shows up here a few seconds later."
-      : "Nothing asked yet. Start it with the button at the top, then text it a question." })));
+  const blocked = state.blocked || [];
+  const blockedSig = JSON.stringify(blocked);
+  if (blockedSig !== lastBlockedSig) {
+    lastBlockedSig = blockedSig;
+    const wrap = document.getElementById("blocked-wrap");
+    wrap.replaceChildren();
+    if (blocked.length) {
+      const unique = [];
+      const seenSenders = new Set();
+      for (const b of blocked) {
+        if (!seenSenders.has(b.sender)) { seenSenders.add(b.sender); unique.push(b); }
+      }
+      wrap.append(h("div", { class: "blocked-box" },
+        h("h2", { text: "Blocked Senders" }),
+        h("p", { class: "hint-line", text: "These tried to ask but aren't in ALLOWED_SENDERS. Click Allow to add a Garmin inReach number or Telegram chat immediately." }),
+        h("ul", { class: "blocked-list" }, unique.map((b) => h("li", {},
+          h("span", { class: "who", text: b.sender }),
+          h("span", { class: "via", text: b.via }),
+          h("span", { class: "preview", text: b.question || "(empty)" }),
+          h("button", { class: "btn primary", onclick: (e) => allowBlocked(e.currentTarget, b.sender) }, "Allow"))))));
+    }
   }
-  board.replaceChildren(...rows);
+
   const unseen = state.recent.filter((r) => !seen.has(rowKey(r))).length;
+  const boardSig = JSON.stringify([running, state.recent, unseen]);
+  if (boardSig !== lastBoardSig) {
+    lastBoardSig = boardSig;
+    const board = document.getElementById("board");
+    const rows = state.recent.map((r) => {
+      const fresh = !seen.has(rowKey(r));
+      return h("tr", { class: fresh ? "fresh" : "" },
+        h("td", { class: "when", text: time(r.at) }),
+        h("td", { class: "who", text: r.sender }),
+        h("td", { class: "q", text: r.question }),
+        h("td", { class: "a" }, r.reply, h("span", { class: "cost", text: cost(r) })),
+        h("td", { class: "sent", title: r.sent ? "Sent" : "Not sent" }, mark(r.sent ? "ok" : "fail")));
+    });
+    if (!rows.length) {
+      rows.push(h("tr", { class: "none" }, h("td", { colspan: "5", text: running
+        ? "Nothing asked yet. Text it a question or email one, and it shows up here a few seconds later."
+        : "Nothing asked yet. Start it with the button at the top, then text it a question." })));
+    }
+    board.replaceChildren(...rows);
+  }
   const tab = document.querySelector('.tab[data-page="activity"]');
   tab.querySelector(".flag")?.remove();
   if (unseen && page !== "activity") tab.append(h("span", { class: "flag", "aria-label": `${unseen} new` }));
+  if (unseen && page === "activity") markSeen();
 
-  const log = document.getElementById("log");
-  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 30;
-  const lines = state.log.map((l) => h("li", { class: l.level }, h("span", { class: "t", text: time(l.at) }), h("span", { text: l.text })));
-  log.replaceChildren(...(lines.length ? lines : [h("li", { class: "empty", text: "Nothing logged yet." })]));
-  if (atBottom) log.scrollTop = log.scrollHeight;
+  const logSig = JSON.stringify(state.log);
+  if (logSig !== lastLogSig) {
+    lastLogSig = logSig;
+    const log = document.getElementById("log");
+    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 30;
+    const lines = state.log.map((l) => h("li", { class: l.level }, h("span", { class: "t", text: time(l.at) }), h("span", { text: l.text })));
+    log.replaceChildren(...(lines.length ? lines : [h("li", { class: "empty", text: "Nothing logged yet." })]));
+    if (atBottom) log.scrollTop = log.scrollHeight;
+  }
 }
 
 function filled(key) {
+  if (key in changes) return Boolean(changes[key]);
   const f = state.settings?.find((s) => s.key === key);
   return Boolean(f && (f.secret ? f.saved : f.value));
 }
+function senderValue() {
+  if ("ALLOWED_SENDERS" in changes) return changes.ALLOWED_SENDERS;
+  return state.settings?.find((s) => s.key === "ALLOWED_SENDERS")?.value || "";
+}
 function ready() {
+  const senders = senderValue().split(",").map((s) => s.trim()).filter(Boolean);
+  const hasPhone = senders.some((s) => s.startsWith("+"));
+  const hasPasscode = filled("PASSCODE");
   const twilio = ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_PHONE_FROM"].every(filled);
   const phone = ["ANDROID_URL", "ANDROID_USER", "ANDROID_PASSWORD"].every(filled);
+  const telegram = filled("TELEGRAM_BOT_TOKEN");
   const mail = ["MAIL_ADDRESS", "MAIL_PASSWORD"].every(filled);
-  const failed = ["Twilio", "Android phone", "Email"].some((name) => checks[name]?.ok === false);
-  return filled("ALLOWED_SENDERS") && (twilio || phone || mail) && !failed;
+  const failed = ["Twilio", "Android phone", "Telegram", "Email"].some((name) => checks[name]?.ok === false);
+  const hasWay = mail || telegram || ((hasPhone || hasPasscode) && (twilio || phone));
+  return (senders.length > 0 || hasPasscode || telegram) && hasWay && !failed;
 }
 
 /* The first section with an empty field it needs, or a failed check */
 function firstUnfinished() {
-  const needed = filled("ALLOWED_SENDERS") ? null : "Who Can Ask";
+  const needed = (filled("ALLOWED_SENDERS") || filled("PASSCODE") || filled("TELEGRAM_BOT_TOKEN")) ? null : "Who Can Ask";
   const failed = Object.entries(SECTIONS).find(([, info]) => info.check && checks[info.check]?.ok === false);
-  const way = ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_PHONE_FROM", "ANDROID_URL", "ANDROID_USER", "ANDROID_PASSWORD", "MAIL_ADDRESS", "MAIL_PASSWORD"].some(filled) ? null : "Twilio";
+  const anyTransport = [
+    ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_PHONE_FROM"],
+    ["ANDROID_URL", "ANDROID_USER", "ANDROID_PASSWORD"],
+    ["TELEGRAM_BOT_TOKEN"],
+    ["MAIL_ADDRESS", "MAIL_PASSWORD"],
+  ].some((keys) => keys.every(filled));
+  const way = anyTransport ? null : "Twilio";
   const name = needed || failed?.[0] || way;
   return name ? document.getElementById(`s-${name.toLowerCase().replace(/\W+/g, "-")}`) : null;
 }
@@ -848,25 +994,30 @@ function openUnfinished() {
   return true;
 }
 
+let markSeenTimer = null;
 function markSeen() {
-  if (!state) return;
+  if (!state || markSeenTimer) return;
   // Held until the page has been looked at for a moment, the way a changed gate stays lit.
-  setTimeout(() => {
+  markSeenTimer = setTimeout(() => {
+    markSeenTimer = null;
     if (page !== "activity") return;
     for (const r of state.recent) seen.add(rowKey(r));
     sessionStorageSet("seen", JSON.stringify([...seen].slice(-200)));
+    lastBoardSig = "";
     renderActivity();
   }, 2500);
 }
 
 async function toggleRun(button) {
   await busy(button, async () => {
+    if (!state.running && Object.keys(changes).length) await saveChanges();
     if (!state.running && !ready() && openUnfinished()) {
       throw new Error("It needs someone allowed to ask and a way in that works before it can start.");
     }
     const path = state.running ? "/api/stop" : "/api/start";
     const result = await api(path, { dryRun: document.getElementById("dry").checked });
     Object.assign(state, result);
+    lastBoardSig = "";
     renderActivity();
     if (path === "/api/start") show("activity");
   });
@@ -875,6 +1026,11 @@ async function toggleRun(button) {
 
 /* Commands */
 function renderCommands() {
+  const notice = document.getElementById("commands-notice");
+  notice.replaceChildren();
+  if (state.pluginError) {
+    notice.append(h("div", { class: "notice fail", role: "alert" }, mark("fail"), h("p", { text: state.pluginError })));
+  }
   const off = new Set((state.settings.find((s) => s.key === "COMMANDS_OFF")?.value || "").split(",").map((w) => w.trim().toLowerCase()).filter(Boolean));
   document.getElementById("ref").replaceChildren(...state.commands.map((c) => {
     const id = `c-${c.words[0]}`;
@@ -893,6 +1049,8 @@ async function toggleCommand(c, on, off) {
   if (!on) off.add(c.words[0]);
   try {
     state = await api("/api/save", { changes: { COMMANDS_OFF: [...off].join(",") } });
+    delete changes.COMMANDS_OFF;
+    updateSavebar();
     renderAll();
     toast(`${c.words[0]} is ${on ? "on" : "off"}${state.restartNeeded ? ". Restart it to use the change." : "."}`);
   } catch (err) {
@@ -908,14 +1066,41 @@ function renderAll() {
 }
 
 async function refresh() {
+  if (document.hidden) return;
   try {
     Object.assign(state, await api("/api/activity"));
+    disconnected = "";
     renderActivity();
-  } catch { /* the next tick tries again */ }
+  } catch (err) {
+    disconnected = err.message;
+    renderActivity();
+  }
 }
 
 async function start() {
-  for (const tab of document.querySelectorAll(".tab")) tab.addEventListener("click", () => show(tab.dataset.page));
+  const tabs = [...document.querySelectorAll(".tab")];
+  for (const tab of tabs) {
+    tab.addEventListener("click", () => show(tab.dataset.page));
+    tab.addEventListener("keydown", (e) => {
+      const idx = tabs.indexOf(tab);
+      let next = null;
+      if (e.key === "ArrowRight") next = tabs[(idx + 1) % tabs.length];
+      else if (e.key === "ArrowLeft") next = tabs[(idx - 1 + tabs.length) % tabs.length];
+      else if (e.key === "Home") next = tabs[0];
+      else if (e.key === "End") next = tabs[tabs.length - 1];
+      if (next) { e.preventDefault(); show(next.dataset.page); next.focus(); }
+    });
+  }
+  for (const btn of document.querySelectorAll(".limit-pick button")) {
+    btn.addEventListener("click", () => {
+      tryLimit = btn.dataset.limit ? Number(btn.dataset.limit) : null;
+      for (const b of document.querySelectorAll(".limit-pick button")) {
+        b.setAttribute("aria-pressed", String(b === btn));
+      }
+      const def = state?.settings?.find((s) => s.key === "MAX_SMS_CHARS")?.value || "300";
+      document.getElementById("tally-limit").textContent = tryLimit || def;
+    });
+  }
   document.getElementById("run").addEventListener("click", (e) => toggleRun(e.currentTarget));
   document.getElementById("save").addEventListener("click", (e) => save(e.currentTarget));
   document.getElementById("discard").addEventListener("click", () => { changes = {}; updateSavebar(); renderSetup(); });

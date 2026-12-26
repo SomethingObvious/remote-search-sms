@@ -43,13 +43,14 @@ class FakeMessages:
         self.listed: list[dict[str, Any]] = []
         self.create_error: Exception | None = None
 
-    def list(self, to: str, date_sent_after: datetime) -> list[Any]:
+    def list(self, to: str, date_sent_after: datetime, limit: int | None = None) -> list[Any]:
         self.listed.append({"to": to, "date_sent_after": date_sent_after})
         # The API compares dates only, which is why the inbox looks a day further back.
         found = [
             m for m in self.stored if m.to == to and m.date_sent.date() >= date_sent_after.date()
         ]
-        return sorted(found, key=lambda m: m.date_sent, reverse=True)
+        ordered = sorted(found, key=lambda m: m.date_sent, reverse=True)
+        return ordered[:limit] if limit else ordered
 
     def create(self, to: str, from_: str, body: str) -> Any:
         if self.create_error:

@@ -109,7 +109,11 @@ def test_one_bad_question_doesnt_stop_the_rest(folder: Path) -> None:
     built = poller(folder)
     failing = Incoming("+1", "help", "sms", lambda _t: False)
     built.inboxes = [ListInbox([items(sent, 1)[0], failing, *items(sent, 1)])]
-    with patch.object(built.responder, "reply", side_effect=[RuntimeError("bug"), "ok", "ok"]):
+    with patch.object(
+        built.responder,
+        "prepare",
+        side_effect=[RuntimeError("bug"), ("ok", lambda: None), ("ok", lambda: None)],
+    ):
         assert built.poll() == 1
     assert sent == ["ok"]
     assert [r["reply"] for r in built.recent] == ["ok", "ok"]

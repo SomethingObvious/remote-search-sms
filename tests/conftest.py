@@ -36,7 +36,7 @@ def _no_network(*args: Any, **kwargs: Any) -> Any:
 # requests, the Google client and Twilio's client all go through the socket module.
 # ddgs does its HTTP in Rust, below it, so its class is blocked by name.
 real_session = net.session
-net.session = _no_network  # type: ignore[assignment]
+net.session = _no_network
 socket.socket.connect = _no_network  # type: ignore[method-assign]
 socket.create_connection = _no_network
 socket.getaddrinfo = _no_network
@@ -47,11 +47,13 @@ ddgs.DDGS = _no_network  # type: ignore[misc, assignment]
 def _fresh() -> Iterator[None]:
     """Clear the per-run caches and the search cooldowns, and make every wait instant."""
     places.geocode.cache_clear()
+    places.reverse_coords.cache_clear()
     local.nominatim.cache_clear()
     tides.chs_stations.cache_clear()
     tides.noaa_stations.cache_clear()
     search._resting.clear()
     net._last_call.clear()
+    net.clear_ttl_cache()
     with patch("time.sleep"):
         yield
 
@@ -77,10 +79,12 @@ def fake_web(responses: dict[str, Response]) -> Iterator[list[tuple[str, dict[st
     """
     calls: list[tuple[str, dict[str, Any]]] = []
 
+    ordered = sorted(responses.items(), key=lambda kv: len(kv[0]), reverse=True)
+
     def respond(url: str, name: str, **kwargs: Any) -> Any:
         params = kwargs.get("params") or {}
         calls.append((url, params))
-        for prefix, value in responses.items():
+        for prefix, value in ordered:
             if url.startswith(prefix):
                 if isinstance(value, BaseException):
                     raise value

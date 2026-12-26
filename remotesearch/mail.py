@@ -1,6 +1,7 @@
 """Mail in over IMAP and answers out over SMTP, logged in with an app password."""
 
 import base64
+import binascii
 import contextlib
 import email
 import imaplib
@@ -11,11 +12,11 @@ import ssl
 from collections.abc import Callable, Iterator
 from email.message import EmailMessage, Message
 from email.policy import default as email_policy
-from email.utils import parseaddr
+from email.utils import getaddresses
 
 from bs4 import BeautifulSoup
 
-from .config import sender_permitted
+from .config import phone_number, sender_permitted
 from .net import REQUEST_TIMEOUT
 from .reply import Incoming
 from .text import clean_query
@@ -55,6 +56,7 @@ LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
 # 6045551234@txt.bell.ca, so mail from an address like that gets its answer by SMS.
 PHONE_GATEWAY = re.compile(r"\+?1?\d{10}")
 NO_REPLY = re.compile(r"no[._-]?reply|do[._-]?not[._-]?reply|mailer-daemon|postmaster")
+MAX_HTML_BYTES = 256 * 1024
 
 
 class MailboxError(Exception):
@@ -123,8 +125,17 @@ def imap_utf7(text: str) -> str:
 
 
 def split_host(text: str, port: int) -> tuple[str, int]:
-    host, _, given = text.partition(":")
-    return host, int(given) if given.isdecimal() else port
+    text = text.strip()
+    if text.startswith("["):
+        host, sep, rest = text[1:].partition("]")
+        if sep and rest.startswith(":") and rest[1:].isdecimal():
+            return host, int(rest[1:])
+        return host, port
+    if text.count(":") == 1:
+        host, _, given = text.partition(":")
+        if given.isdecimal():
+            return host, int(given)
+    return text, port
 
 
 def tls_for(host: str) -> ssl.SSLContext:
@@ -132,15 +143,31 @@ def tls_for(host: str) -> ssl.SSLContext:
 
 
 def sender_address(message: Message) -> str:
-    """The From address, lowercased, or an empty string when there isn't one clear address."""
-    # parseaddr takes the address in the angle brackets. A plain regex takes the first
-    # thing shaped like an address, which can be a fake one in the display name.
+    """The single From address, lowercased, or an empty string when missing or ambiguous."""
     try:
-        address = parseaddr(str(message.get("From", "")))[1].lower()
+        headers = [str(v) for v in message.get_all("From", [])]
+        addresses = [addr.strip().lower() for _, addr in getaddresses(headers) if "@" in addr]
     except (IndexError, ValueError, TypeError, AttributeError):
         # The strict header parser throws on some broken From lines, like (x):a@b.c.
         return ""
-    return address if "@" in address else ""
+    # Reject multi-address From headers to prevent display/spoofing ambiguity.
+    return addresses[0] if len(addresses) == 1 else ""
+
+
+def is_automated(message: Message, own_address: str) -> bool:
+    """True for auto-responders, bounces, and mail from our own address to avoid reply loops."""
+    if own_address and sender_address(message) == own_address.lower():
+        return True
+    auto = str(message.get("Auto-Submitted", "")).strip().lower()
+    if auto and auto != "no":
+        return True
+    if message.get("X-Autoreply") or message.get("X-Auto-Response-Suppress"):
+        return True
+    prec = str(message.get("Precedence", "")).strip().lower()
+    if prec in ("bulk", "auto_reply", "junk"):
+        return True
+    ret_path = str(message.get("Return-Path", "")).strip()
+    return ret_path == "<>"
 
 
 # Where a reply's own text ends: the quoted message under it, or a signature.
@@ -156,24 +183,50 @@ def own_text(body: str) -> str:
     return body[: found.start()] if found else body
 
 
+def _part_text(part: Message, is_html: bool) -> str:
+    try:
+        body = part.get_content() if isinstance(part, EmailMessage) else None
+    except (LookupError, ValueError):
+        body = None
+    if not isinstance(body, str):
+        try:
+            payload = part.get_payload(decode=True)
+        except (binascii.Error, ValueError):
+            payload = None
+        if not isinstance(payload, bytes | bytearray):
+            return ""
+        body = payload.decode("utf-8", "replace")
+    if is_html:
+        soup = BeautifulSoup(body[:MAX_HTML_BYTES], "html.parser")
+        for tag in soup(["style", "script", "head"]):
+            tag.decompose()
+        body = soup.get_text("\n")
+    return clean_query(own_text(body))
+
+
 def extract_query(message: Message) -> str | None:
-    """The question in a message, from its plain text if it has some and its HTML if not."""
+    """The question in a message: plain text, HTML, carrier text attachment, or Subject."""
     if not isinstance(message, EmailMessage):
         return None
     for kind in ("plain", "html"):
         part = message.get_body(preferencelist=(kind,))
         if part is None:
             continue
-        try:
-            body = part.get_content()
-        except (LookupError, ValueError):  # a charset Python doesn't know, or a broken body
-            body = part.get_payload(decode=True).decode("utf-8", "replace")  # type: ignore[union-attr]
-        if kind == "html":
-            body = BeautifulSoup(body, "html.parser").get_text("\n")
-        text = clean_query(own_text(body))
+        text = _part_text(part, is_html=(kind == "html"))
         if text:
             return text
-    return None
+    # Carrier MMS-to-email gateways often deliver the text as a text/plain attachment.
+    for part in message.walk():
+        if (
+            part.get_content_type() == "text/plain"
+            and part.get_content_disposition() == "attachment"
+        ):
+            text = _part_text(part, is_html=False)
+            if text:
+                return text
+    # Fall back to the Subject line when someone sends a subject-only email on weak signal.
+    subject = re.sub(r"^(?:re|fwd?):\s*", "", str(message.get("Subject", "")).strip(), flags=re.I)
+    return clean_query(subject) or None
 
 
 def reply_to(message: Message, text: str, address: str) -> EmailMessage:
@@ -183,7 +236,8 @@ def reply_to(message: Message, text: str, address: str) -> EmailMessage:
     reply["To"] = sender_address(message)
     subject = re.sub(r"\s+", " ", str(message.get("Subject", ""))).strip() or "your question"
     reply["Subject"] = subject if subject.lower().startswith("re:") else f"Re: {subject}"
-    message_id = str(message.get("Message-ID", "")).strip()
+    reply["Auto-Submitted"] = "auto-replied"
+    message_id = re.sub(r"[\r\n]+", "", str(message.get("Message-ID", ""))).strip()
     if message_id:
         reply["In-Reply-To"] = message_id
         reply["References"] = message_id
@@ -197,7 +251,9 @@ def search_terms(allowed: set[str]) -> list[str]:
     Asking the server to filter means mail from anyone else is never fetched or touched,
     so this can read a mailbox that's also used for other things.
     """
-    sources = sorted(a.replace('"', "").replace("\\", "") for a in allowed if "+" not in a[:1])
+    sources = sorted(
+        a.replace('"', "").replace("\\", "") for a in allowed if not a.startswith(("+", "tg:"))
+    )
     odd = [s for s in sources if not s.isascii()]
     if odd:
         raise SystemExit(
@@ -242,6 +298,8 @@ class Mailbox:
         try:
             conn.login(self.address, self.password)
         except imaplib.IMAP4.abort:
+            with contextlib.suppress(OSError):
+                conn.shutdown()
             raise  # the connection dropped mid-login, which the next poll retries
         except imaplib.IMAP4.error as exc:
             with contextlib.suppress(OSError):
@@ -251,7 +309,13 @@ class Mailbox:
             raise LoginError(
                 f"{self.host} turned down the login for {self.address} ({exc})"
             ) from None
-        status, _ = conn.select(f'"{imap_utf7(self.folder)}"')
+        escaped = imap_utf7(self.folder).replace("\\", "\\\\").replace('"', '\\"')
+        try:
+            status, _ = conn.select(f'"{escaped}"')
+        except BaseException:
+            with contextlib.suppress(OSError):
+                conn.shutdown()
+            raise
         if status != "OK":
             with contextlib.suppress(imaplib.IMAP4.error, OSError):
                 conn.logout()
@@ -259,14 +323,25 @@ class Mailbox:
         self.conn = conn
         return conn
 
+    def _drop(self) -> None:
+        if self.conn:
+            with contextlib.suppress(OSError):
+                self.conn.shutdown()
+            self.conn = None
+
     def run(self, command: str, *args: str) -> list[object]:
         """One UID command, dropping the connection when it fails so the next poll reconnects."""
         try:
-            status, data = self.open().uid(command, *args)
+            conn = self.open()
+            if command == "SEARCH" and hasattr(conn, "noop"):
+                conn.noop()
+            status, data = conn.uid(command, *args)
         except (imaplib.IMAP4.abort, OSError):
-            self.conn = None
+            self._drop()
             raise
         if status != "OK":
+            if command == "SEARCH":
+                self._drop()
             raise imaplib.IMAP4.error(f"{command} answered {status}: {data!r}")
         return list(data)
 
@@ -279,7 +354,9 @@ class Mailbox:
     def message(self, uid: str) -> Message:
         # PEEK leaves it unread, so mail it decides not to answer stays as it was.
         data = self.run("FETCH", uid, "(BODY.PEEK[])")
-        raw = next(part[1] for part in data if isinstance(part, tuple))
+        raw = next((part[1] for part in data if isinstance(part, tuple)), None)
+        if not isinstance(raw, bytes | bytearray):
+            raise imaplib.IMAP4.error(f"message {uid} vanished before fetch")
         return email.message_from_bytes(raw, policy=email_policy)
 
     def mark_read(self, uid: str) -> None:
@@ -333,16 +410,20 @@ class MailInbox:
         allowed: set[str],
         sms_senders: set[str],
         text_phone: Callable[[str], bool] | None,
+        text_number: Callable[[str, str], bool] | None = None,
         phone: str = "",
         dry_run: bool = False,
+        on_blocked: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self.box = box
         self.smtp_host = smtp_host
         self.allowed = allowed
         self.sms_senders = sms_senders
         self.text_phone = text_phone
+        self.text_number = text_number
         self.phone = phone
         self.dry_run = dry_run
+        self.on_blocked = on_blocked
         self.terms = search_terms(allowed)
         # UIDs it won't look at again, as they're left unread: mail waiting at start-up,
         # mail that only looked like it came from an allowed sender, and dry runs.
@@ -382,6 +463,12 @@ class MailInbox:
             if not sender_permitted(sender, self.allowed):
                 self.skip.add(uid)
                 logger.warning("Ignoring mail from %r as it isn't in ALLOWED_SENDERS", sender)
+                if self.on_blocked and sender:
+                    self.on_blocked(sender, "Email", extract_query(message) or "")
+                continue
+            if is_automated(message, self.box.address):
+                self.skip.add(uid)
+                logger.info("Ignoring automated mail from %s to avoid a reply loop", sender)
                 continue
             # Marked read before the reply goes out. The other way round, a message
             # that can't be marked gets answered (and billed) again on every poll.
@@ -413,22 +500,37 @@ class MailInbox:
             exc,
         )
 
+    def _gateway_phone(self, sender: str) -> str:
+        """If a carrier gateway sender matches an allowed +phone number, return that number."""
+        local = sender.partition("@")[0]
+        if not PHONE_GATEWAY.fullmatch(local):
+            return ""
+        digits = re.sub(r"\D", "", local)
+        candidate = phone_number(f"+{digits}" if len(digits) == 11 else f"+1{digits}")
+        return candidate if candidate and candidate in self.allowed else ""
+
     def _incoming(self, uid: str, message: Message, sender: str) -> Incoming | None:
         query = extract_query(message)
         if not query:
             logger.warning("Message %s had no text to answer", uid)
             return None
         if self.answers_by_sms(sender):
+            direct = self._gateway_phone(sender)
+            send_number = self.text_number
+            if direct and send_number:
+                return Incoming(
+                    sender, query, "sms", lambda text: send_number(direct, text), direct
+                )
             if self.text_phone:
                 return Incoming(sender, query, "sms", self.text_phone, self.phone)
-            # With no Twilio, the gateway turns an email back into a text to that phone.
+            # With no Twilio or Android phone, the gateway turns an email back into a text.
             return Incoming(sender, query, "sms", lambda text: self.email(message, text))
         if NO_REPLY.search(sender.partition("@")[0]):
             # Garmin inReach mail comes from no.reply.inreach@garmin.com, and only the
             # link inside it reaches the device.
             logger.warning(
                 "Not answering %s, as it's a no-reply address and an email back would go "
-                "nowhere. Text the Twilio number from that device instead.",
+                "nowhere. Text your Twilio or Android number from that device instead.",
                 sender,
             )
             return None

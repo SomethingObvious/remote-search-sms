@@ -9,10 +9,10 @@ from typing import Any
 import requests
 from twilio.base.exceptions import TwilioException
 
-from .config import phone_number, sender_permitted
+from .config import phone_number
 from .net import REQUEST_TIMEOUT
 from .reply import Incoming
-from .state import Seen, State
+from .state import Seen, State, authorize_sender
 from .text import clean_query
 
 logger = logging.getLogger("remotesearch")
@@ -23,8 +23,9 @@ LOOKBACK = timedelta(days=1)
 # Twilio acts on these itself on North American numbers, and after STOP it refuses to
 # text that phone at all, so answering them would only log a failed send.
 OPT_OUT_WORDS = frozenset(
-    "STOP STOPALL UNSUBSCRIBE CANCEL END QUIT START YES UNSTOP".split()  # noqa: SIM905
+    "STOP STOPALL UNSUBSCRIBE CANCEL END QUIT OPTOUT REVOKE START YES UNSTOP".split()  # noqa: SIM905
 )
+MOST_LISTED = 500
 
 
 def twilio_client(config: dict[str, str]) -> Any:
@@ -73,6 +74,8 @@ class TwilioInbox:
         *,
         allowed: set[str],
         catch_up: bool = False,
+        passcode: str = "",
+        on_blocked: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self.client = client
         self.number = number
@@ -80,19 +83,33 @@ class TwilioInbox:
         self.text = text
         self.allowed = allowed
         self.catch_up = catch_up
+        self.passcode = passcode
+        self.on_blocked = on_blocked
 
     def fetch(self) -> Iterator[Incoming]:
         seen = Seen(self.state, "twilio", LOOKBACK)
-        listed = self.client.messages.list(to=self.number, date_sent_after=seen.since)
+        listed = self.client.messages.list(
+            to=self.number, date_sent_after=seen.since, limit=MOST_LISTED
+        )
         inbound = (m for m in listed if m.direction == "inbound" and m.status == "received")
         fresh = seen.fresh(inbound, lambda m: m.sid, _sent_at, catch_up=self.catch_up)
         for message in fresh:
             seen.handled(message.sid, _sent_at(message))
-            sender = phone_number(message.from_ or "") or ""
-            if not sender_permitted(sender, self.allowed):
-                logger.warning("Ignoring a text from %r as it isn't in ALLOWED_SENDERS", sender)
-                continue
+            raw = str(message.from_ or "")
+            sender = phone_number(raw) or ""
             query = clean_query(message.body or "")
+            ok, query = authorize_sender(
+                sender,
+                raw,
+                query,
+                via="Twilio",
+                allowed=self.allowed,
+                state=self.state,
+                passcode=self.passcode,
+                on_blocked=self.on_blocked,
+            )
+            if not ok:
+                continue
             if not query:
                 logger.warning("Text %s had nothing in it to answer", message.sid)
                 continue
@@ -100,3 +117,4 @@ class TwilioInbox:
                 logger.warning("Leaving %r from %s to Twilio's own opt-out handling", query, sender)
                 continue
             yield Incoming(sender, query, "sms", partial(self.text, sender))
+        seen.finish()

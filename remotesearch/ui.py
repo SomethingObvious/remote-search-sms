@@ -14,13 +14,25 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import __version__, commands
-from .checks import run_all, send_test_text
-from .config import KEYS, SETTINGS, beside_config, load_config, save_config, setting, word_list
+from .android import PhoneAuthError
+from .checks import run_all, run_one, send_test_text
+from .config import (
+    KEYS,
+    SETTINGS,
+    beside_config,
+    load_config,
+    save_config,
+    sender_list,
+    setting,
+    word_list,
+)
 from .mail import LoginError, MailboxError
 from .poller import Poller
 from .reply import DEFAULT_PLUGINS, DEFAULT_SMS_CHARS, Answerer
+from .telegram import TelegramAuthError
 from .text import sms_segments
 
 logger = logging.getLogger("remotesearch")
@@ -34,11 +46,17 @@ class LogLines(logging.Handler):
 
     def __init__(self) -> None:
         super().__init__(logging.INFO)
+        self._lock = threading.Lock()
         self.lines: deque[dict[str, str]] = deque(maxlen=300)
 
     def emit(self, record: logging.LogRecord) -> None:
         when = datetime.fromtimestamp(record.created, UTC).isoformat(timespec="seconds")
-        self.lines.append({"at": when, "level": record.levelname, "text": record.getMessage()})
+        with self._lock:
+            self.lines.append({"at": when, "level": record.levelname, "text": record.getMessage()})
+
+    def snapshot(self, limit: int = 120) -> list[dict[str, str]]:
+        with self._lock:
+            return list(self.lines)[-limit:]
 
 
 class App:
@@ -112,17 +130,22 @@ class App:
         }
 
     def activity(self) -> dict[str, Any]:
+        poller = self.poller
         return {
             "running": self.running(),
             "dryRun": self.dry_run,
             "started": self.started if self.running() else "",
             "error": self.error or self.plugin_error,
+            "pluginError": self.plugin_error,
             "restartNeeded": self.saved_while_running and self.running(),
-            "recent": [cost(r) for r in self.poller.recent.copy()] if self.poller else [],
-            "log": list(self.log.lines)[-120:],
+            "recent": [cost(r) for r in poller.snapshot_recent()] if poller else [],
+            "blocked": poller.snapshot_blocked() if poller else [],
+            "log": self.log.snapshot(120),
         }
 
-    def save(self, changes: dict[str, Any]) -> dict[str, Any]:
+    def save(self, changes: Any) -> dict[str, Any]:
+        if not isinstance(changes, dict):
+            raise ValueError("changes has to be an object.")
         clean: dict[str, str] = {}
         for key, value in changes.items():
             if key not in KEYS or not isinstance(value, str):
@@ -135,17 +158,52 @@ class App:
             self.saved_while_running = self.running() or self.starting
         return self.state()
 
-    def ask(self, question: str) -> dict[str, Any]:
+    def allow(self, sender: str) -> dict[str, Any]:
+        """Append ``sender`` to ALLOWED_SENDERS and allow it immediately for SMS/Telegram."""
+        candidate = sender.strip()
+        if not candidate or "," in candidate:
+            raise ValueError("Pass one sender to allow.")
+        if os.environ.get("ALLOWED_SENDERS"):
+            raise ValueError(
+                "ALLOWED_SENDERS is set in the environment, so update it there instead."
+            )
+        # Validate the entry using sender_list before saving.
+        parsed = sender_list({"ALLOWED_SENDERS": candidate})
+        if len(parsed) != 1:
+            raise ValueError(f"{candidate!r} isn't a valid sender.")
+        canonical = next(iter(parsed))
+        with self.lock:
+            current = self.config().get("ALLOWED_SENDERS", "").strip()
+            parts = [p.strip() for p in current.split(",") if p.strip()]
+            existing = sender_list({"ALLOWED_SENDERS": current})
+            if canonical not in existing:
+                parts.append(canonical)
+                save_config(self.path, {"ALLOWED_SENDERS": ",".join(parts)})
+            if self.poller:
+                self.poller.allow_sender(canonical)
+            # Email IMAP search terms only update on restart; SMS/Telegram take effect live.
+            if not canonical.startswith(("+", "tg:")) and (self.running() or self.starting):
+                self.saved_while_running = True
+        return self.state()
+
+    def ask(self, question: str, chars: int | None = None) -> dict[str, Any]:
         config = self.config()
-        limit = setting(config, "MAX_SMS_CHARS", DEFAULT_SMS_CHARS)
+        limit = chars or setting(config, "MAX_SMS_CHARS", DEFAULT_SMS_CHARS)
+        if not (1 <= limit <= 1600):
+            raise ValueError("Characters per text has to be between 1 and 1600.")
         pages = Answerer(config, limit).pages(question)
         return {
             "limit": limit,
             "pages": [{"text": p, "chars": len(p), "segments": sms_segments(p)} for p in pages],
         }
 
-    def check(self) -> dict[str, Any]:
-        return {"results": [r.as_dict() for r in run_all(self.config())]}
+    def check(self, name: str = "") -> dict[str, Any]:
+        config = self.config()
+        if name:
+            one = run_one(config, name)
+            if one is not None:
+                return {"results": [one.as_dict()]}
+        return {"results": [r.as_dict() for r in run_all(config)]}
 
     def test_text(self, via: str) -> dict[str, Any]:
         return {"sent": send_test_text(self.config(), via)}
@@ -155,14 +213,20 @@ class App:
             if self.running() or self.starting:
                 return self.activity()
             self.error = ""
+            self.saved_while_running = False
             self.starting = True
         # Built outside the lock, because it can spend a while connecting to the mail
         # server and Save needs the lock meanwhile.
         try:
             poller = Poller(self.config(), source=self.path, dry_run=dry_run)
-        finally:
+        except LoginError as exc:
             with self.lock:
                 self.starting = False
+            raise LoginError(f"{exc}. Check the app password on Setup") from None
+        except BaseException:
+            with self.lock:
+                self.starting = False
+            raise
         with self.lock:
             self.poller = poller
             self.stop_event = threading.Event()
@@ -170,6 +234,7 @@ class App:
             self.started = datetime.now(UTC).isoformat(timespec="seconds")
             self.thread = threading.Thread(target=self._run, name="poller", daemon=True)
             self.thread.start()
+            self.starting = False
         return self.activity()
 
     def _run(self) -> None:
@@ -179,6 +244,8 @@ class App:
             self.poller.run(self.stop_event)
         except LoginError as exc:
             self.error = f"{exc}. Check the app password on Setup."
+        except (PhoneAuthError, TelegramAuthError) as exc:
+            self.error = f"{exc}. Check the credentials on Setup."
         except Exception as exc:  # shown on the page, as nobody is watching a terminal
             logger.exception("The poller stopped")
             self.error = f"It stopped after an error it couldn't get past ({exc})."
@@ -194,6 +261,10 @@ class App:
             thread.join(timeout=15)
         return self.activity()
 
+    def close(self) -> None:
+        self.stop()
+        logger.removeHandler(self.log)
+
 
 def cost(row: dict[str, Any]) -> dict[str, Any]:
     """A row of Activity with what its first text cost."""
@@ -201,12 +272,23 @@ def cost(row: dict[str, Any]) -> dict[str, Any]:
     return row | {"chars": len(first), "segments": sms_segments(first) if first else 0}
 
 
+def _opt_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("limit has to be a whole number.")
+    return value
+
+
 ACTIONS = {
     "/api/state": lambda app, _: app.state(),
     "/api/activity": lambda app, _: app.activity(),
-    "/api/save": lambda app, body: app.save(body.get("changes") or {}),
-    "/api/ask": lambda app, body: app.ask(str(body.get("question", ""))),
-    "/api/check": lambda app, _: app.check(),
+    "/api/save": lambda app, body: app.save(body.get("changes") if "changes" in body else {}),
+    "/api/allow": lambda app, body: app.allow(str(body.get("sender", ""))),
+    "/api/ask": lambda app, body: app.ask(
+        str(body.get("question", "")), _opt_int(body.get("limit"))
+    ),
+    "/api/check": lambda app, body: app.check(str(body.get("name") or "")),
     "/api/test-text": lambda app, body: app.test_text(str(body.get("via") or "")),
     "/api/start": lambda app, body: app.start(bool(body.get("dryRun"))),
     "/api/stop": lambda app, _: app.stop(),
@@ -250,36 +332,55 @@ def handler(app: App, port: int) -> type[BaseHTTPRequestHandler]:
 
         def trusted_host(self) -> bool:
             # A page on any other site can't reach this, as a rebound DNS name or a
-            # cross-site request arrives with some other Host.
-            if self.headers.get("Host", "") in hosts:
-                return True
-            self.send_json(HTTPStatus.FORBIDDEN, {"error": "This page only answers on 127.0.0.1."})
-            return False
+            # cross-site request arrives with some other Host or Origin.
+            host = self.headers.get("Host", "").lower()
+            if host not in hosts:
+                self.send_json(
+                    HTTPStatus.FORBIDDEN, {"error": "This page only answers on 127.0.0.1."}
+                )
+                return False
+            origin = self.headers.get("Origin", "").lower()
+            if origin and origin not in {f"http://{h}" for h in hosts}:
+                self.send_json(
+                    HTTPStatus.FORBIDDEN, {"error": "This page only answers on 127.0.0.1."}
+                )
+                return False
+            return True
 
         def do_GET(self) -> None:
             if not self.trusted_host():
                 return
-            if self.path in ("/", "/index.html"):
+            route = urlsplit(self.path).path
+            if route in ("/", "/index.html"):
                 self.send(HTTPStatus.OK, page(app.token), "text/html; charset=utf-8")
-            elif self.path.removeprefix("/static/") in STATIC:
-                name = self.path.removeprefix("/static/")
+            elif route.removeprefix("/static/") in STATIC:
+                name = route.removeprefix("/static/")
                 data = resources.files(__package__).joinpath("static", name).read_bytes()
                 self.send(HTTPStatus.OK, data, "font/woff2")
             else:
-                self.send_json(HTTPStatus.NOT_FOUND, {"error": f"There's nothing at {self.path}."})
+                self.send_json(HTTPStatus.NOT_FOUND, {"error": f"There's nothing at {route}."})
 
         def do_POST(self) -> None:
             if not self.trusted_host():
                 return
-            action = ACTIONS.get(self.path)
+            route = urlsplit(self.path).path
+            action = ACTIONS.get(route)
             if not action:
-                self.send_json(HTTPStatus.NOT_FOUND, {"error": f"There's nothing at {self.path}."})
+                self.send_json(HTTPStatus.NOT_FOUND, {"error": f"There's nothing at {route}."})
                 return
             # A form on another site can post here but can't set this header.
             if not secrets.compare_digest(self.headers.get("X-Token", ""), app.token):
                 self.send_json(HTTPStatus.FORBIDDEN, {"error": "Reload the page to get a new key."})
                 return
-            size = int(self.headers.get("Content-Length") or 0)
+            raw_len = self.headers.get("Content-Length") or "0"
+            try:
+                size = int(raw_len)
+            except ValueError:
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Bad Content-Length."})
+                return
+            if size < 0:
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Bad Content-Length."})
+                return
             if size > MOST_BODY:
                 self.send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "That's too big."})
                 return
@@ -291,7 +392,7 @@ def handler(app: App, port: int) -> type[BaseHTTPRequestHandler]:
                 self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             except Exception as exc:
-                logger.exception("%s failed", self.path)
+                logger.exception("%s failed", route)
                 self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"That failed ({exc})."})
                 return
             self.send_json(HTTPStatus.OK, result)
@@ -303,6 +404,15 @@ class Server(ThreadingHTTPServer):
     # On Windows SO_REUSEADDR lets a second server bind a port the first still listens
     # on, so a second setup page would silently take over the first one's address.
     allow_reuse_address = sys.platform != "win32"
+    daemon_threads = True
+
+
+def _can_open_browser() -> bool:
+    if sys.platform.startswith("linux") and not (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    ):
+        return False
+    return True
 
 
 def serve(config_path: str | Path, port: int, *, open_browser: bool = True) -> None:
@@ -316,12 +426,17 @@ def serve(config_path: str | Path, port: int, *, open_browser: bool = True) -> N
         server.RequestHandlerClass = handler(app, port)
     url = f"http://127.0.0.1:{port}/"
     print(f"The setup page is at {url} (Ctrl-C stops it)")
-    if open_browser:
-        webbrowser.open(url)
+    timer: threading.Timer | None = None
+    if open_browser and _can_open_browser():
+        timer = threading.Timer(0.2, webbrowser.open, args=(url,))
+        timer.daemon = True
+        timer.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        app.stop()
+        if timer:
+            timer.cancel()
+        app.close()
         server.server_close()

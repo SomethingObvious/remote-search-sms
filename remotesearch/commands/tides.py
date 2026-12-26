@@ -8,7 +8,7 @@ from typing import Any, NamedTuple
 from zoneinfo import ZoneInfo
 
 from .. import net
-from ..places import find, km_between, place_label
+from ..places import find, km_between, place_label, zone_for
 from . import command
 
 logger = logging.getLogger("remotesearch")
@@ -76,9 +76,15 @@ def chs_tides(station: Station, now: datetime) -> list[Tide]:
             "to": (now + WINDOW).strftime("%Y-%m-%dT%H:%M:%SZ"),
         },
     )
-    events = [e for e in events or [] if isinstance(e, dict) and "value" in e]
+    events = [
+        e
+        for e in events or []
+        if isinstance(e, dict) and e.get("value") is not None and e.get("eventDate")
+    ]
     tides = []
     for i, event in enumerate(events):
+        if len(events) < 2:
+            break
         # The series is only times and heights, so a high is one above its neighbour.
         other = events[i + 1] if i + 1 < len(events) else events[i - 1]
         when = datetime.fromisoformat(event["eventDate"])
@@ -117,7 +123,15 @@ SOURCES: dict[
     "noaa": (noaa_stations, noaa_tides),
 }
 # Each country's own service first, then its neighbour's, for a town near the border.
-ORDER = {"CA": ("chs", "noaa"), "US": ("noaa", "chs")}
+ORDER = {
+    "CA": ("chs", "noaa"),
+    "US": ("noaa", "chs"),
+    "PR": ("noaa",),
+    "VI": ("noaa",),
+    "GU": ("noaa",),
+    "AS": ("noaa",),
+    "MP": ("noaa",),
+}
 
 
 def nearest(hit: dict[str, Any]) -> tuple[Station, float] | None:
@@ -146,7 +160,7 @@ def modelled(hit: dict[str, Any], now: datetime) -> list[Tide] | None:
             "timezone": "UTC",
         },
     )
-    if not isinstance(data, dict) or "latitude" not in data:
+    if not isinstance(data, dict) or "latitude" not in data or "longitude" not in data:
         return None
     if (
         km_between(hit["latitude"], hit["longitude"], data["latitude"], data["longitude"])
@@ -198,7 +212,7 @@ def tide(place: str) -> str | None:
     if not hit:
         return None
     now = net.now().replace(microsecond=0)
-    zone = ZoneInfo(hit.get("timezone") or "UTC")
+    zone = zone_for(hit)
     found = nearest(hit)
     if found:
         station, away = found
@@ -218,3 +232,53 @@ def tide(place: str) -> str | None:
         f"which can be an hour off: {listed(model, zone, now, rounded=True)} "
         f"({now.astimezone(zone):%Z}, heights from mean sea level)"
     )
+
+
+@command(
+    "marine",
+    "swell",
+    help="marine <place>: wave height, swell period and sea temperature from Open-Meteo.",
+    loose=True,
+    listed=False,
+)
+def marine(place: str) -> str | None:
+    hit = find(place)
+    if not hit:
+        return None
+    data = net.get_json(
+        MARINE,
+        "Open-Meteo Marine",
+        params={
+            "latitude": hit["latitude"],
+            "longitude": hit["longitude"],
+            "current": "wave_height,wave_period,swell_wave_height,swell_wave_period,"
+            "sea_surface_temperature",
+            "timezone": "auto",
+        },
+    )
+    if not isinstance(data, dict) or "latitude" not in data or "longitude" not in data:
+        return None
+    if (
+        km_between(hit["latitude"], hit["longitude"], data["latitude"], data["longitude"])
+        > MODEL_RANGE_KM
+    ):
+        return f"There's no marine forecast covering {place_label(hit)}."
+    now = data.get("current")
+    if not isinstance(now, dict):
+        return None
+    parts = []
+    if now.get("wave_height") is not None:
+        wave = f"waves {now['wave_height']:.1f}m"
+        if now.get("wave_period") is not None:
+            wave += f" @ {now['wave_period']:.0f}s"
+        parts.append(wave)
+    if now.get("swell_wave_height") is not None:
+        swell = f"swell {now['swell_wave_height']:.1f}m"
+        if now.get("swell_wave_period") is not None:
+            swell += f" @ {now['swell_wave_period']:.0f}s"
+        parts.append(swell)
+    if now.get("sea_surface_temperature") is not None:
+        parts.append(f"sea {now['sea_surface_temperature']:.0f}C")
+    if not parts:
+        return None
+    return f"{place_label(hit)}: {', '.join(parts)}"

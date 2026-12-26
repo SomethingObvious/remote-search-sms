@@ -1,39 +1,42 @@
 # Remote Search over SMS
 
-Search the web from a phone that can text but has no data. A computer at home watches for questions, looks each one up in free web sources and texts the answer back. I built it for trips with a bar of signal or a satellite and no data, where `tide Tofino` from a trailhead comes back as a normal SMS.
+Search the web from a phone that can text but has no data. A computer at home watches for questions, looks each one up in free web sources, and sends the answer back over SMS, Telegram, or email. I built it for trips with a bar of signal or a satellite link and no data, where `tide Tofino` or `w 49.15,-125.90` from a trailhead comes back as a normal text.
 
 ## Ways to Reach It
 
-Texting your Twilio number is the simplest. The computer polls Twilio's API for new texts, so there is no webhook or public address to set up, and listing your number in `ALLOWED_SENDERS` turns it on. That works from anything that sends ordinary SMS:
+Texting your Twilio number is the simplest way over plain SMS. The computer polls Twilio's API for new texts, so there is no webhook or public address to set up, and listing your number in `ALLOWED_SENDERS` turns it on. That works from anything that sends ordinary SMS:
 
 - An iPhone 14 or later on iOS 18, through Messages via satellite in Canada and the US, when your carrier supports SMS by satellite. You need to be outside with a clear view of the sky.
 - Rogers Satellite in Canada or T-Mobile's T-Satellite in the US, which carry plain SMS to any number.
-- A Garmin inReach. It has no number of its own, and Garmin's forums say its texts go out from whichever Garmin number the gateway picks. Each of those has to be in `ALLOWED_SENDERS`, and a text from one that is not gets ignored, with its number in the log.
+- A Garmin inReach. It has no fixed number of its own, and its texts go out from whichever Garmin gateway number is assigned. You can either click Allow on the Activity page after the first text arrives, or set an optional `PASSCODE` so texting `<passcode> <question>` from any rotating gateway number (or a friend's phone) trusts that number for 7 days. Add `:160` after an inReach number in `ALLOWED_SENDERS` (like `+15125551234:160,+16045551234`) to cap it at 160 characters while keeping 300 for your phone.
 
-An old Android phone with a SIM can stand in for Twilio, which skips the per-text fees and the registration. It stays plugged in at home on the same network, running the free [SMS Gateway for Android](https://sms-gate.app) app (1.59 or newer) with its local server on. `ANDROID_URL`, `ANDROID_USER` and `ANDROID_PASSWORD` come from that app's Local Server card. Turn off RCS chats in the phone's messages app, because texts from phones with RCS never reach the gateway, and turn off battery optimization for the app so Android does not put it to sleep. With both set up, it answers each text where it came in and uses the phone for texts to `PHONE_TO`.
+An old Android phone with a SIM can stand in for Twilio, which skips the per-text fees and the registration. It stays plugged in at home on the same network, running the free [SMS Gateway for Android](https://sms-gate.app) app (1.59 or newer) with its local server on. `ANDROID_URL`, `ANDROID_USER`, and `ANDROID_PASSWORD` come from that app's Local Server card. Turn off RCS chats in the phone's messages app, because texts from phones with RCS never reach the gateway, and turn off battery optimization for the app so Android does not put it to sleep. With both set up, it answers each text where it came in and uses the phone for texts to `PHONE_TO`.
 
-It also reads an email inbox over IMAP, logging in with an app password. Gmail, iCloud, Fastmail, Yahoo and AOL work with just the address and password, and any other provider needs `IMAP_HOST` and `SMTP_HOST`. Proton works through its Bridge app running on the same computer, with the password Bridge shows. Outlook and Hotmail mailboxes cannot be read, because Microsoft only lets them into IMAP with an OAuth sign-in. It only opens mail from the allowed senders and leaves everything else unread, though a separate address for this is still the simplest.
+A Telegram bot (`TELEGRAM_BOT_TOKEN` from `@BotFather`) works over HTTPS polling with no webhook and no SMS fees, which is handy on airline free-messaging Wi-Fi, Starlink, or travel SIMs. Add your numeric Telegram user ID as `tg:123456789` in `ALLOWED_SENDERS`, or message the bot once and click Allow on the Activity page.
 
-A text to that address through your carrier's SMS-to-email gateway (from something like `6045551234@txt.bell.ca`) gets its answer texted to `PHONE_TO` when Twilio is set up, and emailed back to the gateway otherwise. Several carriers have closed their gateways (Rogers in 2023, AT&T in 2025), so that part depends on yours. From an inReach, text the Twilio number and not the email address, because the only way to answer its mail is a form on Garmin's site.
+It also reads an email inbox over IMAP, logging in with an app password. Gmail, iCloud, Fastmail, Yahoo, and AOL work with just the address and password, and any other provider needs `IMAP_HOST` and `SMTP_HOST`. Proton works through its Bridge app running on the same computer, with the password Bridge shows. Outlook and Hotmail mailboxes cannot be read, because Microsoft only lets them into IMAP with an OAuth sign-in. It only opens mail from the allowed senders and leaves everything else unread, though a separate address for this is still the simplest.
+
+A text to that address through your carrier's SMS-to-email gateway (from something like `6045551234@txt.bell.ca`) gets its answer texted back through your Android phone or Twilio when either is set up (preferring the sender's own allowed number, then `PHONE_TO`), and emailed back to the gateway otherwise. Several carriers have closed their gateways (Rogers in 2023, AT&T in 2025), so that part depends on yours. From an inReach, text your Twilio or Android number rather than the email address, because Garmin's email reply only works through a web form.
 
 ## Commands
 
-The first word picks the source and the rest is the question. Anything else is a web search.
+The first word picks the source and the rest is the question. Anything else is a web search (with offline shortcuts for plain arithmetic like `(3+4)*2` and unit conversions like `100 f to c`). Place commands accept town names, `lat,lon` or DMS coordinates, map links, and `here`.
 
 | Text | Answer |
 | --- | --- |
-| `weather <place>`, `forecast <place>` | Open-Meteo, now or over 3 days, plus Environment Canada or National Weather Service alerts |
-| `sun <place>`, `time <place>` | sunrise and sunset, or the local time |
-| `tide <place>` | next highs and lows at the nearest Canadian or NOAA station, or Open-Meteo's tide model on coasts with none |
-| `avy <place>` | danger ratings and problems from Avalanche Canada, or avalanche.org in the US |
-| `road <town or highway>` | closures and events from DriveBC, Québec 511 or the province's or state's 511 site, like `road coquihalla` or `road hwy 2 AB` |
+| `weather <place>` (`w`, `wx`), `forecast <place>` (`fc`) | Open-Meteo conditions (wind, gusts, alerts) or a 3-day forecast |
+| `sun <place>`, `time <place>` (`tz`) | sunrise and sunset, or the local time |
+| `tide <place>`, `marine <place>` (`swell`) | Canadian or NOAA tide stations (or Open-Meteo's tide model), wave and swell conditions |
+| `avy <place>`, `aqi <place>` (`smoke`) | Avalanche Canada or avalanche.org ratings, Open-Meteo air quality and PM2.5 smoke |
+| `road <town or highway>` (`hwy`, `511`) | closures and events from DriveBC, Québec 511, or the province's or state's 511 site |
 | `drive <place> to <place>` | distance and time from OSRM, with no traffic |
-| `calc`, `convert`, `translate` | arithmetic, units and currency (ECB rates), MyMemory translation |
-| `news [topic]`, `score <team>` | Google News headlines, ESPN scores |
-| `hours <business> <town>` | opening hours, address and phone from OpenStreetMap |
-| `define`, `wiki`, `so` | Wiktionary, Wikipedia, Stack Overflow |
-| `reddit`, `quora`, `youtube`, `site <domain>` | a web search of that one site |
-| `more`, `help`, `help <word>` | the rest of a long answer, the command list, one command's details |
+| `calc`, `convert` (`conv`, `fx`), `translate` (`tr`) | arithmetic, units (including area and pressure) and ECB currency rates, MyMemory or AI translation |
+| `news [topic]`, `score <team or league>` | Google News headlines, ESPN team or league (`score nhl`) scores |
+| `hours <business> <town>` | opening hours, address, and phone from OpenStreetMap |
+| `define` (`def`), `wiki`, `so` | Wiktionary, Wikipedia, Stack Overflow |
+| `reddit`, `quora`, `youtube` (`yt`), `site <domain>` | a web search of that one site |
+| `loc <place>`, `ping`, `ai <question>`, `web <query>` | save your `here` place, liveness check, direct model answer, or plain web without AI |
+| `more` (`m`, `next`), `help` (`h`, `?`), `help <word>` | the next page of a long answer, the command list, or one command's details |
 
 The news comes from the Google News edition in `NEWS_REGION`, which is a country code like `GB` for the English edition there, or `CA:fr` for the French one in Canada. It is `CA` unless you set it. Reddit's API is closed to personal apps and Quora has none, so those answers are the top search result's title and snippet. Replies are folded into GSM-7 and cut into 300-character pages, since one character outside GSM-7 bills a reply at more than twice as many segments.
 
@@ -49,75 +52,43 @@ It needs Python 3.11 or newer.
 
 ```
 python -m venv .venv
-.venv/bin/pip install -e .        # .venv\Scripts\pip on Windows
-remote-search setup
+.venv/bin/pip install -e .             # .venv\Scripts\pip on Windows
+.venv/bin/remote-search setup          # .venv\Scripts\remote-search on Windows
 ```
 
-That opens a page on `127.0.0.1` that fills in `config.txt` for you, checks each account as you go, shows a question's answer the way your phone would get it and starts it. You can also edit `config.txt` by hand from `config.example.txt`. The same names work as environment variables, which win over the file.
+That opens a page on `127.0.0.1` that fills in `config.txt` for you, checks each account as you go, shows a question's answer the way your phone would get it, and starts it. You can also edit `config.txt` by hand from `config.example.txt`. Without `--config`, it checks `./config.txt`, `./.env`, and `~/.config/remote-search/config.txt` (or `%APPDATA%\remote-search\config.txt` on Windows). Environment variables with the same names win over the file.
 
 ```
-remote-search ask "tide Tofino"   # one answer in the terminal, no accounts needed
-remote-search check --text        # try every account and text PHONE_TO once
-remote-search run                 # answer texts and mail until Ctrl-C
-remote-search run --once          # answer what's waiting and exit, for cron
-remote-search run --dry-run       # log replies instead of sending them
-remote-search run --log FILE      # log to FILE instead of the terminal
+remote-search ask "tide Tofino"        # one answer in the terminal, no accounts needed
+remote-search ask                      # interactive SMS simulator with live 'more' and segment stats
+remote-search check --text             # try every account and text PHONE_TO once (--via twilio|android)
+remote-search run                      # answer texts, Telegram, and mail until Ctrl-C
+remote-search run --once               # answer what's waiting and exit, for cron
+remote-search run --dry-run            # log replies instead of sending them
+remote-search run --log FILE           # log to a rotating FILE instead of the terminal
 ```
 
-At startup it skips mail that is already waiting, unless you pass `--catch-up`. Texts that arrive while it is stopped get answered once it is back, and the ones it has handled are kept in `STATE_FILE`. A dry run leaves all of that alone.
+At startup it skips mail and texts that are already waiting on the first run, unless you pass `--catch-up` (which `--once` turns on automatically). Texts that arrive while it is stopped after that get answered once it is back, and the ones it has handled are kept in `STATE_FILE`. A dry run leaves all of that alone.
 
-On an inReach, `MAX_SMS_CHARS=160` keeps every reply to one message, which is about what Garmin passes through. A preset message like `weather here` is worth setting up too, since typing on the device is slow.
+On an inReach, `MAX_SMS_CHARS=160` (or `+15125551234:160` in `ALLOWED_SENDERS`) keeps every reply to one message, which is about what Garmin passes through. A preset message like `weather here` works automatically when Garmin appends your GPS coordinates, or after you save a location with `loc <place>` or `DEFAULT_LOCATION`.
 
 ```
-python -m pip install -e ".[dev]"
-python -m pytest                  # offline tests
-python tests/live_smoke.py        # one real question to each keyless source
+.venv/bin/pip install -e ".[dev]"
+.venv/bin/pytest                       # offline tests
+.venv/bin/python tests/live_smoke.py   # one real question to each keyless source
 ```
 
 ## Keep It Running
 
-`remote-search run` stops when its terminal closes. To start it at every login on Windows, run this in PowerShell from the folder you installed it in. It writes a log, since there is no terminal to show one:
+`remote-search run` stops when its terminal closes. To start it at every login on Windows, macOS, or Linux:
 
 ```
-$dir = (Get-Location).Path
-New-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name RemoteSearch -Force -Value "`"$dir\.venv\Scripts\pythonw.exe`" -m remotesearch run --config `"$dir\config.txt`" --log `"$dir\remote-search.log`""
+remote-search service install          # writes a Run entry, LaunchAgent, or systemd user unit
+remote-search service status           # shows whether login start-up is installed
+remote-search service uninstall        # removes it again
 ```
 
-`Remove-ItemProperty` with the same key and name takes it out again. On a Mac, save this as `~/Library/LaunchAgents/remote-search.plist` with your own paths, then run `launchctl load ~/Library/LaunchAgents/remote-search.plist`:
-
-```
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>remote-search</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/Users/you/remote-search-sms/.venv/bin/remote-search</string>
-    <string>run</string>
-    <string>--config</string><string>/Users/you/remote-search-sms/config.txt</string>
-    <string>--log</string><string>/Users/you/remote-search-sms/remote-search.log</string>
-  </array>
-  <key>RunAtLoad</key><true/>
-</dict>
-</plist>
-```
-
-On Linux with systemd, save this as `~/.config/systemd/user/remote-search.service`, then run `systemctl --user enable --now remote-search`. Its log is in `journalctl --user -u remote-search`, and `loginctl enable-linger` keeps it going while you are logged out.
-
-```
-[Unit]
-Description=Remote Search over SMS
-After=network-online.target
-
-[Service]
-ExecStart=/home/you/remote-search-sms/.venv/bin/remote-search run --config /home/you/remote-search-sms/config.txt
-
-[Install]
-WantedBy=default.target
-```
-
-None of these restart it when it stops. It only stops for a refused login or a mistake in the config, and retrying those every few seconds could get the mailbox locked. It cannot answer while the computer sleeps either, so set it to stay awake while plugged in.
+On Linux, run `loginctl enable-linger` if you want the systemd user unit to stay up while you are logged out. None of these restart it when it stops for a refused login or a mistake in the config, because retrying every few seconds could lock the mailbox. It cannot answer while the computer sleeps either, so set it to stay awake while plugged in.
 
 ## Your Own Commands
 

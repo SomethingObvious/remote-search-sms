@@ -1,22 +1,38 @@
 """The local time somewhere, and a business's hours from OpenStreetMap."""
 
-from datetime import datetime
+import re
 from functools import lru_cache
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from .. import net
-from ..places import find, place_label
+from ..places import find, place_label, zone_for
 from ..text import looks_relevant
 from . import command
 
 
-@command("time", help="time <place>: the local time there, like 'time Tokyo'.", loose=True)
+@command("time", "tz", help="time <place>: the local time there, like 'time Tokyo'.", loose=True)
 def local_time(place: str) -> str | None:
     hit = find(place)
-    if not hit or not hit.get("timezone"):
+    if not hit:
         return None
-    now = datetime.now(ZoneInfo(hit["timezone"]))
+    if not hit.get("timezone"):
+        # Coordinate hits lack a timezone from Nominatim; Open-Meteo resolves it for free.
+        data = net.cached_json(
+            "https://api.open-meteo.com/v1/forecast",
+            "Open-Meteo",
+            ttl=3600,
+            params={
+                "latitude": hit["latitude"],
+                "longitude": hit["longitude"],
+                "timezone": "auto",
+                "forecast_days": 1,
+            },
+        )
+        tz = (data or {}).get("timezone") if isinstance(data, dict) else None
+        if not tz:
+            return None
+        hit = {**hit, "timezone": tz}
+    now = net.now().astimezone(zone_for(hit))
     return f"{place_label(hit)}: {now:%H:%M %a %b} {now.day} ({now:%Z})"
 
 
@@ -49,7 +65,8 @@ def street_address(address: dict[str, str]) -> str:
 )
 def hours(query: str) -> str | None:
     # Nominatim reads "Tim Hortons, Hope" better than "Tim Hortons in Hope".
-    wanted = query.replace(" in ", ", ").replace(" near ", ", ")
+    wanted = re.sub(r"\s+(?:in|near)\s+", ", ", query.strip().rstrip("?!"), flags=re.IGNORECASE)
+    fallback: str | None = None
     for hit in nominatim(wanted):
         name = hit.get("name") or ""
         # A town or a boundary matching the town in the question is no use for its hours.
@@ -64,5 +81,8 @@ def hours(query: str) -> str | None:
         phone = tags.get("phone") or tags.get("contact:phone")
         if phone:
             parts.append(phone)
-        return ". ".join(parts)
-    return None
+        formatted = ". ".join(parts)
+        if opening:
+            return formatted
+        fallback = fallback or formatted
+    return fallback

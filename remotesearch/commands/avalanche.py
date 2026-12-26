@@ -23,13 +23,18 @@ def canada(hit: dict[str, Any]) -> str | None:
         return f"Avalanche Canada has no forecast covering {place_label(hit)}."
     report = data.get("report") or {}
     highlights = html_to_text(report.get("highlights") or "")
-    ratings = (report.get("dangerRatings") or [{}])[0]
+    ratings = (report.get("dangerRatings") or [{}])[0] or {}
+    band_ratings = ratings.get("ratings") or {}
     levels = {
-        label: (ratings.get("ratings") or {}).get(key, {}).get("rating") or {}
+        label: ((band_ratings.get(key) or {}).get("rating") or {})
         for key, label in (("alp", "alpine"), ("tln", "treeline"), ("btl", "below treeline"))
     }
     if {r.get("value") for r in levels.values()} <= {"offseason", None}:
-        return f"Avalanche Canada: {highlights}" if highlights else None
+        return (
+            f"Avalanche Canada: {highlights}"
+            if highlights
+            else f"Avalanche Canada: {place_label(hit)} is out of season, so there's no forecast."
+        )
     # A rating reads "3 - Considerable", and the dash is a wasted character in an SMS.
     shown = [
         f"{label} {str(r.get('display', '?')).replace(' - ', ' ')}" for label, r in levels.items()
@@ -60,7 +65,10 @@ def inside(lon: float, lat: float, geometry: dict[str, Any]) -> bool:
         # Even-odd over every ring, so a point in a hole counts as outside.
         crossings = 0
         for ring in rings:
-            for (x1, y1), (x2, y2) in zip(ring, ring[1:] + ring[:1], strict=True):
+            for p1, p2 in zip(ring, ring[1:] + ring[:1], strict=True):
+                if len(p1) < 2 or len(p2) < 2:
+                    continue
+                x1, y1, x2, y2 = p1[0], p1[1], p2[0], p2[1]
                 if (y1 > lat) != (y2 > lat) and lon < x1 + (lat - y1) * (x2 - x1) / (y2 - y1):
                     crossings += 1
         if crossings % 2:
@@ -68,8 +76,15 @@ def inside(lon: float, lat: float, geometry: dict[str, Any]) -> bool:
     return False
 
 
+def _rating_int(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
 def united_states(hit: dict[str, Any]) -> str:
-    layer = net.get_json(f"{AVALANCHE_ORG}/products/map-layer", "avalanche.org")
+    layer = net.cached_json(f"{AVALANCHE_ORG}/products/map-layer", "avalanche.org", ttl=900)
     lat, lon = hit["latitude"], hit["longitude"]
     zone = next(
         (
@@ -100,11 +115,12 @@ def united_states(hit: dict[str, Any]) -> str:
         name = named[0]
     days: list[dict[str, Any]] = product.get("danger") or []
     today = next((d for d in days if d.get("valid_day") == "current"), {})
-    rated = [(label, LEVELS.get(int(today.get(band) or 0))) for band, label in US_BANDS]
-    if all(level for _, level in rated):
-        danger = ", ".join(f"{label} {level}" for label, level in rated)
-    elif props.get("danger_level") in LEVELS:
-        danger = LEVELS[props["danger_level"]]
+    rated = [(label, LEVELS.get(_rating_int(today.get(band)))) for band, label in US_BANDS]
+    present = [(label, level) for label, level in rated if level]
+    if present:
+        danger = ", ".join(f"{label} {level}" for label, level in present)
+    elif _rating_int(props.get("danger_level")) in LEVELS:
+        danger = LEVELS[_rating_int(props.get("danger_level"))]
     else:
         danger = "no rating today"
     parts = [f"{center}, {name}: {danger}"]
